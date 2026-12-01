@@ -18,6 +18,14 @@ import {
   revealWithdrawalPayoutAdminController,
   reconcileDepositAdminController,
   reconcileWithdrawalAdminController,
+  getBankTransferConfigController,
+  submitBankDepositController,
+  approveDepositAdminController,
+  rejectDepositAdminController,
+  holdDepositAdminController,
+  processWithdrawalAdminController,
+  completeWithdrawalAdminController,
+  holdWithdrawalAdminController,
 } from '../controllers/walletController.js';
 import { handleWebhook } from '../controllers/paymentController.js';
 import { protect, authorize } from '../middleware/index.js';
@@ -45,6 +53,9 @@ router.get('/admin/withdrawals', authorize('admin'), getAllWithdrawalsAdminContr
 router.get('/admin/withdrawals/quarantined', authorize('admin'), getQuarantinedWithdrawalsAdminController);
 router.get('/admin/withdrawals/:id', authorize('admin'), getWithdrawalByIdAdminController);
 router.patch('/admin/withdrawals/:id/approve', authorize('admin'), approveWithdrawalAdminController);
+router.patch('/admin/withdrawals/:id/process', authorize('admin'), processWithdrawalAdminController);
+router.patch('/admin/withdrawals/:id/complete', authorize('admin'), completeWithdrawalAdminController);
+router.patch('/admin/withdrawals/:id/hold', authorize('admin'), holdWithdrawalAdminController);
 router.patch(
   '/admin/withdrawals/:id/reject',
   authorize('admin'),
@@ -63,6 +74,9 @@ router.post(
   authorize('admin'),
   reconcileDepositAdminController
 );
+router.patch('/admin/deposits/:id/approve', authorize('admin'), approveDepositAdminController);
+router.patch('/admin/deposits/:id/reject', authorize('admin'), rejectDepositAdminController);
+router.patch('/admin/deposits/:id/hold', authorize('admin'), holdDepositAdminController);
 router.post(
   '/admin/withdrawals/:id/reconcile',
   authorize('admin'),
@@ -77,9 +91,13 @@ router.post(
 router.get('/', getWallet);
 router.get('/transactions', getTransactions);
 
+// Bank transfer config & details
+router.get('/bank-transfer/config', getBankTransferConfigController);
+
 // Deposit endpoints
 router.post('/deposit/intent', financialLimiter, validateDepositIntent, createDepositIntentController);
 router.post('/deposit/verify', financialLimiter, validateDepositVerify, verifyDepositController);
+router.post('/deposit/bank-transfer', financialLimiter, submitBankDepositController);
 router.get('/deposits', getDepositsController);
 
 // Withdrawal endpoints

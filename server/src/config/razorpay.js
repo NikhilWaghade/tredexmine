@@ -125,7 +125,13 @@ export const verifyPaymentSignature = ({ orderId, paymentId, signature }) => {
  * @returns {boolean}
  */
 export const verifyWebhookSignature = ({ rawBody, signature }) => {
-  if (!rawBody || !signature) {
+  if (
+    !rawBody ||
+    (!Buffer.isBuffer(rawBody) && typeof rawBody !== 'string') ||
+    rawBody.length === 0 ||
+    !signature ||
+    typeof signature !== 'string'
+  ) {
     return false;
   }
 

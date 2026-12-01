@@ -40,6 +40,28 @@ export const getPayments = async (params = {}) => {
   return response.data;
 };
 
+export const approveDeposit = async (id, data = {}) => {
+  const response = await api.patch(`/wallet/admin/deposits/${id}/approve`, data);
+  return response.data;
+};
+
+export const rejectDeposit = async (id, data = {}) => {
+  const payload = typeof data === 'string'
+    ? { reason: data, rejectionReason: data }
+    : {
+        reason: data?.reason || data?.rejectionReason || 'Rejected by administrator',
+        rejectionReason: data?.rejectionReason || data?.reason || 'Rejected by administrator',
+        ...(data?.adminNotes ? { adminNotes: data.adminNotes } : {}),
+      };
+  const response = await api.patch(`/wallet/admin/deposits/${id}/reject`, payload);
+  return response.data;
+};
+
+export const holdDeposit = async (id, data = {}) => {
+  const response = await api.patch(`/wallet/admin/deposits/${id}/hold`, data);
+  return response.data;
+};
+
 export default {
   getOverview,
   getUsers,
@@ -48,5 +70,8 @@ export default {
   getDeposits,
   getReferrals,
   getPayments,
+  approveDeposit,
+  rejectDeposit,
+  holdDeposit,
 };
 

@@ -14,6 +14,12 @@ import {
 } from '../config/razorpay.js';
 import { isTransactionSupported } from './planService.js';
 import { encryptPayoutData, decryptPayoutData } from '../utils/cryptoService.js';
+import {
+  getBankTransferConfig,
+  isBankDepositEnabled,
+  isManualWithdrawalEnabled,
+  isTestModeActive,
+} from '../config/bankTransferConfig.js';
 
 /**
  * Secret key used to sign and verify mock development deposits
@@ -59,6 +65,169 @@ export const maskPayoutIdentifier = (identifier) => {
   }
   if (trimmed.length <= 4) return '****';
   return `******${trimmed.slice(-4)}`;
+};
+
+/**
+ * Validate and normalize bank-generated UTR / transaction reference
+ * @param {string} utr
+ * @returns {string}
+ */
+export const normalizeAndValidateUtr = (utr) => {
+  if (!utr || typeof utr !== 'string') {
+    const error = new Error('Bank-generated UTR/reference number is required');
+    error.statusCode = 400;
+    throw error;
+  }
+  const trimmed = utr.trim().toUpperCase();
+  if (trimmed.length < 6 || trimmed.length > 30 || !/^[A-Z0-9_-]+$/.test(trimmed)) {
+    const error = new Error('UTR must be between 6 and 30 alphanumeric characters (A-Z, 0-9, _, -)');
+    error.statusCode = 400;
+    throw error;
+  }
+  return trimmed;
+};
+
+const TRIVIAL_VERIFICATION_WORDS = new Set([
+  'ok',
+  'okay',
+  'done',
+  'yes',
+  'no',
+  'verified',
+  'approved',
+  'completed',
+  'manual',
+  'test',
+  'confirm',
+  'confirmed',
+  'na',
+  'n/a',
+  'none',
+  'bank',
+  'paid',
+  'settled',
+  'pass',
+  'true',
+]);
+
+/**
+ * Validate independent bank-side settlement evidence supplied by an administrator.
+ * Rejects trivial free-text placeholders or mere echoes of the user's submitted UTR/reference.
+ *
+ * @param {Object} params
+ * @returns {{ source: string }}
+ */
+export const validateBankSettlementEvidence = ({
+  verificationSource,
+  bankStatementRef,
+  userUtr = '',
+  operationReference = '',
+  expectedAmount = undefined,
+  verifiedAmount = undefined,
+}) => {
+  const rawCandidate =
+    (typeof bankStatementRef === 'string' && bankStatementRef.trim()) ||
+    (typeof verificationSource === 'string' && verificationSource.trim()) ||
+    '';
+
+  if (!rawCandidate || rawCandidate.length < 8 || rawCandidate.length > 200) {
+    const error = new Error(
+      'Independent bank-side settlement evidence is required (minimum 8 characters, e.g. bank statement reference or batch ID)'
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const normalizedLower = rawCandidate.toLowerCase();
+  if (TRIVIAL_VERIFICATION_WORDS.has(normalizedLower)) {
+    const error = new Error(
+      'Generic or trivial free-text confirmation cannot be used as bank settlement evidence'
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const normalizedUpper = rawCandidate.toUpperCase();
+  if (
+    (userUtr && normalizedUpper === String(userUtr).trim().toUpperCase()) ||
+    (operationReference && normalizedUpper === String(operationReference).trim().toUpperCase())
+  ) {
+    const error = new Error(
+      'Independent bank settlement evidence cannot simply duplicate the user-submitted UTR or internal reference'
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // Must carry either multi-word bank/ledger context or an explicit reference/statement ID token
+  const wordCount = rawCandidate.split(/\s+/).filter(Boolean).length;
+  const hasRefStructure = /[\d#/_-]/.test(rawCandidate);
+  if (wordCount < 2 && !hasRefStructure) {
+    const error = new Error(
+      'Bank settlement evidence must include a verifiable statement/batch reference or structured bank source'
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (verifiedAmount !== undefined && verifiedAmount !== null && expectedAmount !== undefined) {
+    const numVerified = Number(verifiedAmount);
+    if (!Number.isFinite(numVerified) || Math.abs(numVerified - Number(expectedAmount)) > 1e-4) {
+      const error = new Error(
+        `Verified settlement amount (${verifiedAmount}) does not match expected amount (${expectedAmount})`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  return { source: rawCandidate };
+};
+
+/**
+ * Prevent crediting test/mock deposits onto live wallets or in production.
+ */
+const assertNotTestToLiveDeposit = (deposit, wallet = null) => {
+  const isDepositTest = deposit?.isTest === true || deposit?.provider === 'mock';
+  if (!isDepositTest) return;
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const isLiveWallet = wallet && wallet.isTest === false;
+  const isTestBankDepositInLiveBankMode =
+    deposit?.provider === 'bank_transfer' && !isTestModeActive();
+
+  if (isProd || isLiveWallet || isTestBankDepositInLiveBankMode) {
+    const error = new Error('Test or mock deposits cannot be credited to live wallets');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+};
+
+/**
+ * Persist an immutable financial AuditLog record without swallowing database errors.
+ * Skips only in disconnected unit-test environments where Mongoose is not connected and AuditLog.create is unstubbed.
+ */
+const persistAuditLog = async (auditData, sessionOpt = {}) => {
+  const safeReason = String(auditData.reason || 'Administrative financial operation').trim();
+  const normalizedData = {
+    ...auditData,
+    reason: safeReason.length >= 10 ? safeReason : `Audit: ${safeReason}`.padEnd(10, '.'),
+  };
+
+  const canExecute =
+    process.env.NODE_ENV === 'production' ||
+    mongoose.connection?.readyState === 1 ||
+    AuditLog.create !== mongoose.Model.create;
+
+  if (!canExecute) {
+    return null;
+  }
+
+  if (sessionOpt?.session) {
+    return AuditLog.create([normalizedData], sessionOpt);
+  }
+  return AuditLog.create(normalizedData);
 };
 
 /**
@@ -300,7 +469,7 @@ export const safeUpdateDepositMetadata = async (depositId, doc, updateFields, op
     if (typeof doc.save === 'function') {
       try {
         await doc.save(options);
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -311,7 +480,7 @@ export const safeUpdateDepositMetadata = async (depositId, doc, updateFields, op
         { $set: updateFields },
         options
       );
-    } catch (_) {}
+    } catch (_) { }
   }
 };
 
@@ -337,12 +506,41 @@ export const processDepositCredit = async ({
   paymentId,
   effectiveOrderId,
   session = null,
+  authorizedBankApproval = false,
+  adminId = null,
+  verificationSource = '',
 }) => {
   const depositId = deposit._id;
   const userId = deposit.user;
   // Always enforce authoritative amount strictly from database deposit record
   const depositAmount = deposit.amount;
-  const effectivePaymentId = paymentId || deposit.paymentId || `pay_dep_${Date.now()}`;
+  const effectivePaymentId = paymentId || deposit.paymentId || undefined;
+
+  // Never credit test/mock deposits onto live wallets or in production
+  assertNotTestToLiveDeposit(deposit);
+
+  // Prevent PENDING_VERIFICATION, ON_HOLD, REJECTED, or manual bank_transfer deposits
+  // from being credited via generic or unintended code paths
+  if (!authorizedBankApproval) {
+    if (
+      deposit.provider === 'bank_transfer' ||
+      ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(deposit.status)
+    ) {
+      const error = new Error(
+        'Manual bank transfer or held/pending verification deposits require explicit administrative bank verification'
+      );
+      error.statusCode = 403;
+      throw error;
+    }
+  } else {
+    if (deposit.provider !== 'bank_transfer' || !adminId || !verificationSource) {
+      const error = new Error(
+        'Administrative bank verification requires bank_transfer provider, admin identity, and bank settlement evidence'
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+  }
 
   // Check if MongoDB multi-document transactions are supported
   const supportsTx = isTransactionSupported();
@@ -398,12 +596,21 @@ export const processDepositCredit = async ({
     }
 
     // 2. Atomic Single-Winner CAS claim:
-    // Only one execution can claim the transition from ['created', 'pending'] -> 'completed'
     let claimedDeposit = null;
+    const casAllowedStatuses = authorizedBankApproval
+      ? ['PENDING_VERIFICATION', 'ON_HOLD']
+      : ['created', 'pending'];
+
+    const claimFilter = {
+      _id: depositId,
+      status: { $in: casAllowedStatuses },
+      ...(authorizedBankApproval ? { provider: 'bank_transfer' } : { provider: { $ne: 'bank_transfer' } }),
+    };
+
     const updatePayload = {
       $set: {
         status: 'completed',
-        paymentId: effectivePaymentId,
+        ...(effectivePaymentId ? { paymentId: effectivePaymentId } : {}),
         creditedAt: new Date(),
         'metadata.walletCredited': false,
         'metadata.ledgerCreated': false,
@@ -412,10 +619,7 @@ export const processDepositCredit = async ({
 
     if (typeof Deposit.findOneAndUpdate === 'function') {
       const claimQuery = Deposit.findOneAndUpdate(
-        {
-          _id: depositId,
-          status: { $in: ['created', 'pending'] },
-        },
+        claimFilter,
         updatePayload,
         { new: true, ...sessionOpt }
       );
@@ -433,7 +637,10 @@ export const processDepositCredit = async ({
 
       // Re-fetch current deposit status
       const existingDeposit = await Deposit.findById(depositId);
-      if (existingDeposit && existingDeposit.status === 'completed') {
+      if (
+        existingDeposit &&
+        (existingDeposit.status === 'completed' || existingDeposit.status === 'COMPLETED')
+      ) {
         const currentWallet = await getWalletByUserId(userId);
         return {
           success: true,
@@ -589,14 +796,14 @@ export const processDepositCredit = async ({
     if (ownSession && activeSession) {
       try {
         await activeSession.abortTransaction();
-      } catch (_) {}
+      } catch (_) { }
     }
     throw error;
   } finally {
     if (ownSession && activeSession) {
       try {
         await activeSession.endSession();
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 };
@@ -629,23 +836,25 @@ export const reconcileDepositRecord = async (depositReference) => {
     };
   }
 
-  if (deposit.status === 'failed') {
+  if (['failed', 'REJECTED'].includes(deposit.status)) {
     return {
       status: 'unmodified',
-      message: 'Deposit in status failed does not require reconciliation',
+      message: `Deposit in status ${deposit.status} does not require reconciliation`,
       deposit,
     };
   }
 
   const existingTx = await Transaction.findOne({ reference: depositReference });
   const wallet = await getWalletByUserId(deposit.user);
+  assertNotTestToLiveDeposit(deposit, wallet);
+
   const depositRef = deposit.depositReference;
   const walletAlreadyCredited =
     (Array.isArray(wallet.processedOperations) && wallet.processedOperations.includes(depositRef)) ||
     deposit.metadata?.walletCredited === true;
 
   // Fully consistent case: deposit is completed and ledger entry exists
-  if (deposit.status === 'completed' && existingTx) {
+  if ((deposit.status === 'completed' || deposit.status === 'COMPLETED') && existingTx) {
     return {
       status: 'consistent',
       message: 'Deposit is fully consistent with ledger and wallet',
@@ -700,7 +909,7 @@ export const reconcileDepositRecord = async (depositReference) => {
           wallet: wallet._id,
           reference: { $ne: depositRef },
         }).sort({ createdAt: -1, _id: -1 });
-      } catch (_) {}
+      } catch (_) { }
 
       if (latestTx && typeof latestTx.balanceAfter === 'number') {
         const expectedBalance = Math.round((latestTx.balanceAfter + deposit.amount) * 100) / 100;
@@ -768,7 +977,7 @@ export const reconcileDepositRecord = async (depositReference) => {
               },
             }
           );
-        } catch (_) {}
+        } catch (_) { }
       }
 
       return {
@@ -789,7 +998,7 @@ export const reconcileDepositRecord = async (depositReference) => {
           { user: deposit.user },
           { $addToSet: { processedOperations: depositRef } }
         );
-      } catch (_) {}
+      } catch (_) { }
     }
 
     let transaction;
@@ -834,8 +1043,25 @@ export const reconcileDepositRecord = async (depositReference) => {
     };
   }
 
-  // Case 3: Wallet was NOT credited and ledger record is missing (pending or claimed deposit)
+  // Case 3: Wallet was NOT credited and ledger record is missing.
+  // Security: NEVER create a new wallet credit for an unverified deposit (PENDING_VERIFICATION,
+  // ON_HOLD, created, or unapproved bank_transfer). Only recover an already-authorized credit.
   if (!walletAlreadyCredited && !existingTx) {
+    const isAuthorizedPendingGateway =
+      deposit.status === 'pending' && deposit.provider !== 'bank_transfer';
+    const isAuthorizedCompletedCredit =
+      (deposit.status === 'completed' || deposit.status === 'COMPLETED') &&
+      (deposit.provider !== 'bank_transfer' ||
+        Boolean(deposit.reviewedBy && deposit.metadata?.verificationSource));
+
+    if (!isAuthorizedPendingGateway && !isAuthorizedCompletedCredit) {
+      return {
+        status: 'unmodified',
+        message: `Deposit in status ${deposit.status} is unverified and cannot be credited by reconciliation`,
+        deposit,
+      };
+    }
+
     const updatedWallet = await Wallet.findOneAndUpdate(
       {
         user: deposit.user,
@@ -945,8 +1171,19 @@ export const verifyDeposit = async (
     throw error;
   }
 
+  if (
+    deposit.provider === 'bank_transfer' ||
+    ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(deposit.status)
+  ) {
+    const error = new Error('Manual bank transfer deposits cannot be self-verified');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  assertNotTestToLiveDeposit(deposit);
+
   // 3. Idempotency safeguard: if already completed, return immediately without duplicate credit
-  if (deposit.status === 'completed') {
+  if (deposit.status === 'completed' || deposit.status === 'COMPLETED') {
     const currentWallet = await getWalletByUserId(userId);
     return {
       success: true,
@@ -961,6 +1198,12 @@ export const verifyDeposit = async (
 
   if (deposit.status === 'failed') {
     const error = new Error('Deposit has previously failed and cannot be verified');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (deposit.paymentId && paymentId && String(deposit.paymentId) !== String(paymentId)) {
+    const error = new Error('Gateway payment ID does not match deposit record');
     error.statusCode = 400;
     throw error;
   }
@@ -1036,14 +1279,16 @@ export const getDepositsByUserId = async (userId, options = {}) => {
  * Valid withdrawal status transitions state machine
  */
 export const VALID_WITHDRAWAL_TRANSITIONS = {
-  PENDING: ['APPROVED', 'REJECTED', 'CANCELLED', 'PROCESSING', 'QUARANTINED'],
-  APPROVED: ['PROCESSING', 'REJECTED', 'QUARANTINED'],
-  PROCESSING: ['COMPLETED', 'FAILED', 'APPROVED', 'REJECTED', 'QUARANTINED'],
+  PENDING: ['APPROVED', 'REJECTED', 'CANCELLED', 'QUARANTINED', 'ON_HOLD'],
+  PENDING_ADMIN_APPROVAL: ['APPROVED', 'REJECTED', 'CANCELLED', 'QUARANTINED', 'ON_HOLD'],
+  APPROVED: ['PROCESSING', 'REJECTED', 'QUARANTINED', 'ON_HOLD'],
+  PROCESSING: ['COMPLETED', 'FAILED', 'REJECTED', 'QUARANTINED', 'ON_HOLD'],
   REJECTED: [],
-  COMPLETED: [],
+  COMPLETED: ['ON_HOLD', 'QUARANTINED'],
   FAILED: [],
   CANCELLED: [],
-  QUARANTINED: ['PENDING', 'PROCESSING', 'APPROVED', 'REJECTED'],
+  QUARANTINED: ['PENDING', 'APPROVED', 'REJECTED', 'ON_HOLD'],
+  ON_HOLD: ['PENDING', 'APPROVED', 'REJECTED', 'QUARANTINED'],
 };
 
 /**
@@ -1063,7 +1308,7 @@ const safeUpdateWithdrawalMetadata = async (withdrawalId, doc, updateFields, opt
     if (typeof doc.save === 'function') {
       try {
         await doc.save(options);
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -1074,7 +1319,7 @@ const safeUpdateWithdrawalMetadata = async (withdrawalId, doc, updateFields, opt
         { $set: updateFields },
         options
       );
-    } catch (_) {}
+    } catch (_) { }
   }
 };
 
@@ -1099,6 +1344,11 @@ export const createWithdrawalRequest = async (
     typeof idempotencyKey !== 'string' ||
     idempotencyKey.trim().length === 0
   ) {
+    if (!isManualWithdrawalEnabled()) {
+      const error = new Error('Manual withdrawals are currently disabled');
+      error.statusCode = 403;
+      throw error;
+    }
     const error = new Error('Idempotency key is required for withdrawal request');
     error.statusCode = 400;
     throw error;
@@ -1117,10 +1367,22 @@ export const createWithdrawalRequest = async (
     };
   }
 
-  // 3. Validate withdrawal amount
+  // 3. Enforce manual withdrawal feature flag server-side before creating any new request
+  if (!isManualWithdrawalEnabled()) {
+    const error = new Error('Manual withdrawals are currently disabled');
+    error.statusCode = 403;
+    throw error;
+  }
+
+  // 4. Validate withdrawal amount
   const numAmount = Number(amount);
   if (!numAmount || !Number.isFinite(numAmount) || numAmount < 1) {
     const error = new Error('Withdrawal amount must be a positive finite number');
+    error.statusCode = 400;
+    throw error;
+  }
+  if (Math.abs(Math.round(numAmount * 100) - numAmount * 100) > 1e-6) {
+    const error = new Error('Withdrawal amount cannot have more than 2 decimal places');
     error.statusCode = 400;
     throw error;
   }
@@ -1238,7 +1500,7 @@ export const createWithdrawalRequest = async (
         },
       ],
       refundIssued: false,
-      isTest: true,
+      isTest: isTestModeActive(),
     };
 
     if (transactionStarted && session) {
@@ -1284,7 +1546,7 @@ export const createWithdrawalRequest = async (
     if (ownSession && session) {
       try {
         await session.abortTransaction();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // Safe handling in standalone MongoDB:
@@ -1322,12 +1584,25 @@ export const createWithdrawalRequest = async (
       }
     }
 
+    // Handle concurrent duplicate idempotencyKey E11000 race cleanly after rollback/reversal
+    if (error.code === 11000 || String(error?.message).includes('E11000')) {
+      const concurrentExisting = await Withdrawal.findOne({ user: userId, idempotencyKey: trimmedKey });
+      if (concurrentExisting) {
+        const currentWallet = await getWalletByUserId(userId);
+        return {
+          withdrawal: concurrentExisting,
+          wallet: { balance: currentWallet.balance },
+          isIdempotent: true,
+        };
+      }
+    }
+
     throw error;
   } finally {
     if (ownSession && session) {
       try {
         await session.endSession();
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 };
@@ -1511,7 +1786,7 @@ export const cancelWithdrawalRequest = async (userId, withdrawalId) => {
     if (ownSession && session) {
       try {
         await session.abortTransaction();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // Safe forward-recovery in standalone MongoDB:
@@ -1530,7 +1805,7 @@ export const cancelWithdrawalRequest = async (userId, withdrawalId) => {
     if (ownSession && session) {
       try {
         await session.endSession();
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 };
@@ -1545,7 +1820,11 @@ export const getWithdrawalsByUserId = async (userId, options = {}) => {
   const { limit = 50, page = 1 } = options;
   const skip = (Math.max(1, parseInt(page, 10)) - 1) * Math.max(1, parseInt(limit, 10));
 
-  const withdrawals = await Withdrawal.find({ user: userId })
+  let findUserWithdrawals = Withdrawal.find({ user: userId });
+  if (typeof findUserWithdrawals.select === 'function') {
+    findUserWithdrawals = findUserWithdrawals.select('-payoutDetails.encryptedData -payoutDetails.encryptionIv -payoutDetails.encryptionTag');
+  }
+  const withdrawals = await findUserWithdrawals
     .sort({ createdAt: -1 })
     .skip(skip)
     .limit(parseInt(limit, 10));
@@ -1570,21 +1849,56 @@ export const getWithdrawalsByUserId = async (userId, options = {}) => {
  * @returns {Promise<Object>}
  */
 export const getAllWithdrawalsAdmin = async (options = {}) => {
-  const { status, limit = 50, page = 1 } = options;
+  const { status, limit = 50, page = 1, search = '' } = options;
   const query = {};
 
   if (status && typeof status === 'string' && status.trim() !== '' && status.toUpperCase() !== 'ALL') {
-    query.status = status.toUpperCase();
+    const s = status.toUpperCase();
+    if (s === 'PENDING_ADMIN_APPROVAL' || s === 'PENDING') {
+      query.status = { $in: ['PENDING', 'PENDING_ADMIN_APPROVAL'] };
+    } else {
+      query.status = s;
+    }
   }
 
   if (options.quarantined === true || options.requiresManualReview === true || options.filter === 'quarantined') {
     query['metadata.reconciliationRequiresManualReview'] = true;
   }
 
+  if (search && search.trim()) {
+    const q = search.trim();
+    const orConditions = [
+      { withdrawalReference: { $regex: q, $options: 'i' } },
+      { utr: { $regex: q, $options: 'i' } },
+      { 'payoutDetails.maskedIdentifier': { $regex: q, $options: 'i' } },
+    ];
+
+    if (mongoose.connection?.readyState === 1 || User.find !== mongoose.Model.find) {
+      try {
+        const matchingUsers = await User.find({
+          $or: [
+            { name: { $regex: q, $options: 'i' } },
+            { email: { $regex: q, $options: 'i' } },
+          ],
+        }).select('_id');
+        if (matchingUsers.length > 0) {
+          orConditions.push({ user: { $in: matchingUsers.map((u) => u._id) } });
+        }
+      } catch (_) { }
+    }
+
+    query.$or = orConditions;
+  }
+
   const skip = (Math.max(1, parseInt(page, 10)) - 1) * Math.max(1, parseInt(limit, 10));
 
-  const withdrawals = await Withdrawal.find(query)
+  let findAdminWithdrawals = Withdrawal.find(query);
+  if (typeof findAdminWithdrawals.select === 'function') {
+    findAdminWithdrawals = findAdminWithdrawals.select('-payoutDetails.encryptedData -payoutDetails.encryptionIv -payoutDetails.encryptionTag');
+  }
+  const withdrawals = await findAdminWithdrawals
     .populate('user', 'name email role')
+    .populate('reviewedBy', 'name email')
     .sort({ createdAt: -1 })
     .skip(skip)
     .limit(parseInt(limit, 10));
@@ -1838,7 +2152,7 @@ export const resolveQuarantinedWithdrawalAdmin = async (adminId, withdrawalId, p
     if (ownSession && session) {
       try {
         await session.abortTransaction();
-      } catch (_) {}
+      } catch (_) { }
     }
     const error = new Error('Quarantine resolution conflict: operation is already being resolved by another administrator');
     error.statusCode = 409;
@@ -2009,7 +2323,7 @@ export const resolveQuarantinedWithdrawalAdmin = async (adminId, withdrawalId, p
           { $unset: { 'metadata.resolutionClaimed': 1, 'metadata.reconciliationRequiresManualReview': 1 } },
           sessionOpt
         );
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const stateAfter = {
@@ -2063,7 +2377,7 @@ export const resolveQuarantinedWithdrawalAdmin = async (adminId, withdrawalId, p
     if (ownSession && session) {
       try {
         await session.abortTransaction();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // Fail closed: release claim lock and preserve quarantine on failure
@@ -2078,13 +2392,13 @@ export const resolveQuarantinedWithdrawalAdmin = async (adminId, withdrawalId, p
           },
         }
       );
-    } catch (_) {}
+    } catch (_) { }
     throw err;
   } finally {
     if (ownSession && session) {
       try {
         await session.endSession();
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 };
@@ -2096,21 +2410,53 @@ export const resolveQuarantinedWithdrawalAdmin = async (adminId, withdrawalId, p
  * @param {string|mongoose.Types.ObjectId} withdrawalId
  * @returns {Promise<Object>}
  */
-export const approveWithdrawalAdmin = async (adminId, withdrawalId) => {
+export const approveWithdrawalAdmin = async (adminId, withdrawalId, options = {}) => {
+  const adminNotes = options?.adminNotes ? String(options.adminNotes).trim() : '';
   let approvedWithdrawal = null;
+  let previousStatus = 'PENDING';
+
+  const existingBefore = await Withdrawal.findById(withdrawalId);
+  if (existingBefore) {
+    previousStatus = existingBefore.status;
+  }
+
+  const updateSet = {
+    status: 'APPROVED',
+    reviewedBy: adminId,
+    reviewedAt: new Date(),
+    ...(adminNotes ? { adminNotes } : {}),
+  };
 
   if (mongoose.connection?.readyState === 1 || Withdrawal.findOneAndUpdate !== mongoose.Model.findOneAndUpdate) {
     approvedWithdrawal = await Withdrawal.findOneAndUpdate(
-      { _id: withdrawalId, status: 'PENDING' },
-      { $set: { status: 'APPROVED', reviewedBy: adminId, reviewedAt: new Date() } },
+      { _id: withdrawalId, status: { $in: ['PENDING', 'PENDING_ADMIN_APPROVAL', 'ON_HOLD'] } },
+      {
+        $set: updateSet,
+        $push: {
+          statusHistory: {
+            status: 'APPROVED',
+            changedBy: adminId,
+            changedAt: new Date(),
+            notes: adminNotes || 'Withdrawal request approved by administrator',
+          },
+        },
+      },
       { new: true }
     );
   } else {
-    const existing = await Withdrawal.findById(withdrawalId);
-    if (existing && existing.status === 'PENDING') {
+    const existing = existingBefore;
+    if (existing && ['PENDING', 'PENDING_ADMIN_APPROVAL', 'ON_HOLD'].includes(existing.status)) {
       existing.status = 'APPROVED';
       existing.reviewedBy = adminId;
       existing.reviewedAt = new Date();
+      if (adminNotes) existing.adminNotes = adminNotes;
+      if (!Array.isArray(existing.statusHistory)) existing.statusHistory = [];
+      existing.statusHistory.push({
+        status: 'APPROVED',
+        changedBy: adminId,
+        changedAt: new Date(),
+        notes: adminNotes || 'Withdrawal request approved by administrator',
+      });
       if (typeof existing.save === 'function') {
         await existing.save();
       }
@@ -2140,7 +2486,23 @@ export const approveWithdrawalAdmin = async (adminId, withdrawalId) => {
       error.statusCode = 400;
       throw error;
     }
+
+    const error = new Error('Withdrawal request could not be approved');
+    error.statusCode = 400;
+    throw error;
   }
+
+  await persistAuditLog({
+    entityType: 'Withdrawal',
+    entityId: approvedWithdrawal._id,
+    operationReference: approvedWithdrawal.withdrawalReference,
+    action: 'WITHDRAWAL_APPROVE',
+    performedBy: adminId,
+    decision: 'APPROVE_WITHDRAWAL',
+    reason: adminNotes || 'Admin approved withdrawal request for payout processing',
+    stateBefore: { status: previousStatus },
+    stateAfter: { status: 'APPROVED' },
+  });
 
   return {
     success: true,
@@ -2183,12 +2545,20 @@ export const rejectWithdrawalAdmin = async (adminId, withdrawalId, reason) => {
 
   try {
     // 2. Atomic Compare-And-Swap (CAS) claim:
-    // Only transitions to REJECTED and marks refundIssued: true IF status is PENDING or APPROVED, and refundIssued is false.
+    // Transitions to REJECTED and marks refundIssued: true IF status is PENDING, APPROVED, PROCESSING, or ON_HOLD, and refundIssued is false.
+    const eligibleStatuses = [
+      'PENDING',
+      'PENDING_ADMIN_APPROVAL',
+      'APPROVED',
+      'PROCESSING',
+      'ON_HOLD',
+      'QUARANTINED',
+    ];
     if (mongoose.connection?.readyState === 1 || Withdrawal.findOneAndUpdate !== mongoose.Model.findOneAndUpdate) {
       claimedWithdrawal = await Withdrawal.findOneAndUpdate(
         {
           _id: withdrawalId,
-          status: { $in: ['PENDING', 'APPROVED'] },
+          status: { $in: eligibleStatuses },
           refundIssued: false,
         },
         {
@@ -2201,12 +2571,20 @@ export const rejectWithdrawalAdmin = async (adminId, withdrawalId, reason) => {
             'metadata.refundWalletCredited': false,
             'metadata.refundLedgerCreated': false,
           },
+          $push: {
+            statusHistory: {
+              status: 'REJECTED',
+              changedBy: adminId,
+              changedAt: new Date(),
+              notes: `Rejected by admin: ${rejectionReason}`,
+            },
+          },
         },
         { new: true, ...sessionOpt }
       );
     } else {
       const existing = await Withdrawal.findById(withdrawalId);
-      if (existing && ['PENDING', 'APPROVED'].includes(existing.status) && !existing.refundIssued) {
+      if (existing && eligibleStatuses.includes(existing.status) && !existing.refundIssued) {
         previousStatus = existing.status;
         existing.status = 'REJECTED';
         existing.rejectionReason = rejectionReason;
@@ -2327,6 +2705,21 @@ export const rejectWithdrawalAdmin = async (adminId, withdrawalId, reason) => {
       sessionOpt
     );
 
+    await persistAuditLog(
+      {
+        entityType: 'Withdrawal',
+        entityId: claimedWithdrawal._id,
+        operationReference: claimedWithdrawal.withdrawalReference,
+        action: 'WITHDRAWAL_REJECT_REFUND',
+        performedBy: adminId,
+        decision: 'REJECT_WITHDRAWAL',
+        reason: rejectionReason,
+        stateBefore: { status: previousStatus },
+        stateAfter: { status: 'REJECTED', refundIssued: true },
+      },
+      sessionOpt
+    );
+
     if (transactionStarted && session && ownSession) {
       await session.commitTransaction();
     }
@@ -2340,7 +2733,7 @@ export const rejectWithdrawalAdmin = async (adminId, withdrawalId, reason) => {
     if (ownSession && session) {
       try {
         await session.abortTransaction();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // Safe forward-recovery in standalone MongoDB:
@@ -2357,7 +2750,7 @@ export const rejectWithdrawalAdmin = async (adminId, withdrawalId, reason) => {
     if (ownSession && session) {
       try {
         await session.endSession();
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 };
@@ -2372,7 +2765,11 @@ export const rejectWithdrawalAdmin = async (adminId, withdrawalId, reason) => {
  * @param {string} [params.adminNotes]
  * @returns {Promise<Object>}
  */
-export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { status, adminNotes }) => {
+export const updateWithdrawalStatusAdmin = async (
+  adminId,
+  withdrawalId,
+  { status, adminNotes, utr, verificationSource, bankStatementRef, verifiedAmount }
+) => {
   const targetStatus = String(status || '').toUpperCase();
   const trimmedNotes = adminNotes ? String(adminNotes).trim() : undefined;
 
@@ -2555,7 +2952,7 @@ export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { statu
       return rejectWithdrawalAdmin(adminId, withdrawalId, trimmedNotes);
     }
 
-    // For non-FAILED transitions (e.g. COMPLETED, PROCESSING, APPROVED, PENDING, QUARANTINED):
+    // For non-FAILED transitions (e.g. COMPLETED, PROCESSING, APPROVED, PENDING, QUARANTINED, ON_HOLD):
     const withdrawal = await Withdrawal.findById(withdrawalId);
     if (!withdrawal) {
       const error = new Error('Withdrawal request not found');
@@ -2564,6 +2961,55 @@ export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { statu
     }
 
     const previousDocStatus = withdrawal.status;
+
+    // Gracefully handle self-transitions / notes-only updates without throwing 400
+    if (!targetStatus || targetStatus === withdrawal.status) {
+      if (trimmedNotes) {
+        withdrawal.adminNotes = trimmedNotes;
+      }
+      withdrawal.reviewedBy = adminId;
+      withdrawal.reviewedAt = new Date();
+
+      if (!Array.isArray(withdrawal.statusHistory)) {
+        withdrawal.statusHistory = [];
+      }
+      withdrawal.statusHistory.push({
+        status: withdrawal.status,
+        changedBy: adminId,
+        changedAt: new Date(),
+        notes: trimmedNotes || `Status confirmed as ${withdrawal.status} by administrator`,
+      });
+
+      if (typeof withdrawal.save === 'function') {
+        await withdrawal.save(sessionOpt);
+      }
+
+      // Record immutable audit log without swallowing persistence failures
+      await persistAuditLog(
+        {
+          entityType: 'Withdrawal',
+          entityId: withdrawal._id,
+          operationReference: withdrawal.withdrawalReference,
+          action: 'WITHDRAWAL_STATUS_UPDATE',
+          performedBy: adminId,
+          decision: 'UPDATE_WITHDRAWAL_STATUS',
+          reason: trimmedNotes || `Admin confirmed status ${withdrawal.status} and updated notes`,
+          stateBefore: { status: withdrawal.status },
+          stateAfter: { status: withdrawal.status },
+        },
+        sessionOpt
+      );
+
+      if (ownSession && session) {
+        await session.commitTransaction();
+      }
+
+      return {
+        success: true,
+        message: `Withdrawal request status is already ${withdrawal.status}. Notes updated successfully.`,
+        withdrawal,
+      };
+    }
 
     const allowedNext = VALID_WITHDRAWAL_TRANSITIONS[withdrawal.status] || [];
     if (!allowedNext.includes(targetStatus)) {
@@ -2574,19 +3020,26 @@ export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { statu
       throw error;
     }
 
-    // Handle COMPLETED state: increment totalWithdrawn, update original debit transaction to completed
-    if (targetStatus === 'COMPLETED') {
-      await Wallet.findOneAndUpdate(
-        { user: withdrawal.user },
-        { $inc: { totalWithdrawn: withdrawal.amount } },
-        sessionOpt
-      );
+    // Enforce dedicated verified workflows instead of bypassing via generic status endpoint
+    if (targetStatus === 'APPROVED') {
+      if (ownSession && session) await session.abortTransaction();
+      return approveWithdrawalAdmin(adminId, withdrawalId, { adminNotes: trimmedNotes });
+    }
 
-      await Transaction.findOneAndUpdate(
-        { reference: withdrawal.withdrawalReference },
-        { $set: { status: 'completed' } },
-        sessionOpt
-      );
+    if (targetStatus === 'PROCESSING') {
+      if (ownSession && session) await session.abortTransaction();
+      return processWithdrawalAdmin(adminId, withdrawalId, { utr, adminNotes: trimmedNotes });
+    }
+
+    if (targetStatus === 'COMPLETED') {
+      if (ownSession && session) await session.abortTransaction();
+      return completeWithdrawalAdmin(adminId, withdrawalId, {
+        utr,
+        verificationSource,
+        bankStatementRef,
+        verifiedAmount,
+        adminNotes: trimmedNotes,
+      });
     }
 
     // Handle QUARANTINED state: mark manual review metadata
@@ -2602,6 +3055,15 @@ export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { statu
       withdrawal.metadata = {
         ...withdrawal.metadata,
         reconciliationRequiresManualReview: false,
+      };
+    }
+
+    // Handle ON_HOLD state: track hold metadata
+    if (targetStatus === 'ON_HOLD') {
+      withdrawal.metadata = {
+        ...withdrawal.metadata,
+        heldAt: new Date(),
+        holdReason: trimmedNotes || 'Placed on hold by administrator',
       };
     }
 
@@ -2624,23 +3086,21 @@ export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { statu
 
     await withdrawal.save(sessionOpt);
 
-    // Record immutable audit log
-    try {
-      await AuditLog.create([
-        {
-          entityType: 'Withdrawal',
-          entityId: withdrawal._id,
-          operationReference: withdrawal.withdrawalReference,
-          action: 'WITHDRAWAL_STATUS_UPDATE',
-          performedBy: adminId,
-          reason: trimmedNotes || `Status changed from ${previousDocStatus} to ${targetStatus}`,
-          stateBefore: { status: previousDocStatus },
-          stateAfter: { status: targetStatus },
-        },
-      ], sessionOpt);
-    } catch (auditErr) {
-      // Non-blocking in test environment
-    }
+    // Record immutable audit log without swallowing errors
+    await persistAuditLog(
+      {
+        entityType: 'Withdrawal',
+        entityId: withdrawal._id,
+        operationReference: withdrawal.withdrawalReference,
+        action: 'WITHDRAWAL_STATUS_UPDATE',
+        performedBy: adminId,
+        decision: 'UPDATE_WITHDRAWAL_STATUS',
+        reason: trimmedNotes || `Status changed from ${previousDocStatus} to ${targetStatus}`,
+        stateBefore: { status: previousDocStatus },
+        stateAfter: { status: targetStatus },
+      },
+      sessionOpt
+    );
 
     if (ownSession && session) {
       await session.commitTransaction();
@@ -2655,7 +3115,7 @@ export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { statu
     if (ownSession && session) {
       try {
         await session.abortTransaction();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // Safe forward-recovery in standalone MongoDB:
@@ -2672,7 +3132,7 @@ export const updateWithdrawalStatusAdmin = async (adminId, withdrawalId, { statu
     if (ownSession && session) {
       try {
         await session.endSession();
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 };
@@ -2729,7 +3189,7 @@ export const reconcileWithdrawalRefund = async (idOrReference) => {
             { _id: withdrawal._id },
             { $unset: { 'metadata.refundReconciliationPending': 1 } }
           );
-        } catch (_) {}
+        } catch (_) { }
       }
     }
     return {
@@ -2822,7 +3282,7 @@ export const reconcileWithdrawalRefund = async (idOrReference) => {
           reference: { $ne: refundRef },
         }).sort({ createdAt: -1, _id: -1 });
         latestTx = queryRes;
-      } catch (_) {}
+      } catch (_) { }
 
       if (latestTx && typeof latestTx.balanceAfter === 'number') {
         const expectedBalance = Math.round((latestTx.balanceAfter + withdrawal.amount) * 100) / 100;
@@ -2855,7 +3315,7 @@ export const reconcileWithdrawalRefund = async (idOrReference) => {
         try {
           await session.abortTransaction();
           await session.endSession();
-        } catch (_) {}
+        } catch (_) { }
       }
 
       const quarantineReason =
@@ -2920,7 +3380,7 @@ export const reconcileWithdrawalRefund = async (idOrReference) => {
       if (ownSession && session) {
         try {
           await session.abortTransaction();
-        } catch (_) {}
+        } catch (_) { }
       }
       if (err.code === 11000) {
         transaction = await Transaction.findOne({ reference: refundRef });
@@ -2936,7 +3396,7 @@ export const reconcileWithdrawalRefund = async (idOrReference) => {
       if (ownSession && session) {
         try {
           await session.endSession();
-        } catch (_) {}
+        } catch (_) { }
       }
     }
 
@@ -3035,14 +3495,14 @@ export const reconcileWithdrawalRefund = async (idOrReference) => {
       if (ownSession && session) {
         try {
           await session.abortTransaction();
-        } catch (_) {}
+        } catch (_) { }
       }
       throw err;
     } finally {
       if (ownSession && session) {
         try {
           await session.endSession();
-        } catch (_) {}
+        } catch (_) { }
       }
     }
   }
@@ -3264,6 +3724,7 @@ export const revealWithdrawalPayoutAdmin = async (adminId, withdrawalId, ipAddre
       entityId: withdrawal._id,
       operationReference: withdrawal.withdrawalReference,
       action: 'WITHDRAWAL_PAYOUT_REVEAL',
+      decision: 'REVEAL_PAYOUT',
       performedBy: adminId,
       reason: 'Administrator unmasked and inspected payout credentials for execution',
       stateBefore: { maskedIdentifier: withdrawal.payoutDetails?.maskedIdentifier || '' },
@@ -3285,6 +3746,853 @@ export const revealWithdrawalPayoutAdmin = async (adminId, withdrawalId, ipAddre
     ifscCode: decrypted?.ifscCode || '',
     upiId: decrypted?.upiId || '',
     rawDetails: decrypted || null,
+  };
+};
+
+/* ==========================================================================
+   BANK TRANSFER & ADMIN APPROVAL EXTENSIONS
+   ========================================================================== */
+
+/**
+ * Get public bank transfer configuration and business bank account details
+ * Returns details only if deposit feature is enabled
+ */
+export const getBankTransferConfigService = async () => {
+  return getBankTransferConfig();
+};
+
+/**
+ * Submit manual bank transfer deposit with UTR reference
+ * @param {string|mongoose.Types.ObjectId} userId
+ * @param {Object} params
+ * @param {number} params.amount
+ * @param {string} params.utr
+ * @param {Date|string} params.paymentDate
+ * @param {string} params.payerName
+ * @param {string} [params.receiptNotes]
+ * @param {string} [params.receiptUrl]
+ * @param {string} [params.idempotencyKey]
+ * @returns {Promise<Object>}
+ */
+export const submitBankDepositRequest = async (
+  userId,
+  { amount, utr, paymentDate, payerName, receiptNotes, receiptUrl, idempotencyKey }
+) => {
+  // 1. Feature flag check
+  if (!isBankDepositEnabled()) {
+    const error = new Error('Bank transfer deposits are currently disabled');
+    error.statusCode = 403;
+    throw error;
+  }
+
+  // 2. Ensure user has a wallet
+  const wallet = await getWalletByUserId(userId);
+
+  // 3. Validate amount
+  const numAmount = Number(amount);
+  if (!numAmount || !Number.isFinite(numAmount) || numAmount < 100 || numAmount > 500000) {
+    const error = new Error('Deposit amount must be between 100 and 500,000 INR');
+    error.statusCode = 400;
+    throw error;
+  }
+  if (Math.abs(Math.round(numAmount * 100) - numAmount * 100) > 1e-6) {
+    const error = new Error('Deposit amount cannot have more than 2 decimal places');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // 4. Validate UTR (Bank Reference Number)
+  if (!utr || typeof utr !== 'string') {
+    const error = new Error('Bank-generated UTR/reference number is required');
+    error.statusCode = 400;
+    throw error;
+  }
+  const trimmedUtr = utr.trim().toUpperCase();
+  if (trimmedUtr.length < 6 || trimmedUtr.length > 30 || !/^[A-Z0-9_-]+$/.test(trimmedUtr)) {
+    const error = new Error('UTR must be between 6 and 30 alphanumeric characters');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // 5. Enforce UTR Uniqueness across all deposits
+  const existingUtr = await Deposit.findOne({ utr: trimmedUtr });
+  if (existingUtr) {
+    const error = new Error('Duplicate UTR: This reference number has already been submitted');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // 6. Validate Payment Date
+  if (!paymentDate) {
+    const error = new Error('Payment date is required');
+    error.statusCode = 400;
+    throw error;
+  }
+  const parsedDate = new Date(paymentDate);
+  if (isNaN(parsedDate.getTime())) {
+    const error = new Error('Invalid payment date format');
+    error.statusCode = 400;
+    throw error;
+  }
+  const now = new Date();
+  if (parsedDate > new Date(now.getTime() + 10 * 60 * 1000)) {
+    const error = new Error('Payment date cannot be in the future');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // 7. Validate Payer Name
+  if (!payerName || typeof payerName !== 'string' || payerName.trim().length < 2) {
+    const error = new Error('Payer name is required and must be at least 2 characters');
+    error.statusCode = 400;
+    throw error;
+  }
+  const trimmedPayerName = payerName.trim().slice(0, 80);
+
+  // 8. Idempotency pre-check
+  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
+  if (trimmedKey) {
+    const existingDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
+    if (existingDeposit) {
+      return {
+        deposit: existingDeposit,
+        isIdempotent: true,
+      };
+    }
+  }
+
+  // 9. Generate unique deposit reference
+  const depositReference = `DEP-BNK-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+  // 10. Create Deposit document with status PENDING_VERIFICATION
+  // CRITICAL: DO NOT CREDIT WALLET AT THIS STAGE!
+  const deposit = await Deposit.create({
+    user: userId,
+    wallet: wallet._id,
+    amount: numAmount,
+    currency: 'INR',
+    depositReference,
+    provider: 'bank_transfer',
+    status: 'PENDING_VERIFICATION',
+    utr: trimmedUtr,
+    payerName: trimmedPayerName,
+    paymentDate: parsedDate,
+    receiptNotes: receiptNotes ? String(receiptNotes).trim().slice(0, 500) : '',
+    receiptUrl: receiptUrl ? String(receiptUrl).trim() : '',
+    idempotencyKey: trimmedKey || undefined,
+    statusHistory: [
+      {
+        status: 'PENDING_VERIFICATION',
+        changedBy: userId,
+        changedAt: new Date(),
+        notes: 'Deposit submitted by user awaiting admin bank verification',
+      },
+    ],
+    metadata: {
+      submissionChannel: 'bank_transfer_manual',
+      verificationMethod: 'bank_statement_review',
+    },
+    isTest: isTestModeActive(),
+  });
+
+  return {
+    success: true,
+    message: 'Deposit submitted successfully. Your wallet will be credited once verified.',
+    deposit,
+    isIdempotent: false,
+  };
+};
+
+/**
+ * Admin: Approve a manual bank deposit and credit wallet atomically
+ * @param {string|mongoose.Types.ObjectId} adminId
+ * @param {string|mongoose.Types.ObjectId} depositId
+ * @param {Object} [options]
+ * @param {string} [options.adminNotes]
+ * @param {string} [options.verificationSource]
+ * @returns {Promise<Object>}
+ */
+export const approveDepositAdmin = async (adminId, depositId, options = {}) => {
+  const { adminNotes, verificationSource, bankStatementRef, verifiedAmount } = options;
+  const deposit = await Deposit.findById(depositId);
+  if (!deposit) {
+    const error = new Error('Deposit record not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (deposit.status === 'completed' || deposit.status === 'COMPLETED') {
+    const currentWallet = await getWalletByUserId(deposit.user);
+    return {
+      success: true,
+      isAlreadyVerified: true,
+      message: 'Deposit has already been verified and credited',
+      deposit,
+      wallet: { balance: currentWallet.balance },
+    };
+  }
+
+  if (deposit.provider !== 'bank_transfer') {
+    const error = new Error(
+      `Manual admin approval is restricted to bank_transfer deposits (provider is ${deposit.provider})`
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  assertNotTestToLiveDeposit(deposit);
+
+  if (!['PENDING_VERIFICATION', 'ON_HOLD'].includes(deposit.status)) {
+    const error = new Error(`Cannot approve deposit with status ${deposit.status}`);
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // A user-submitted UTR alone must NOT authorize wallet credit;
+  // enforce independent bank-side settlement evidence before crediting wallet.
+  const evidence = validateBankSettlementEvidence({
+    verificationSource,
+    bankStatementRef,
+    userUtr: deposit.utr,
+    operationReference: deposit.depositReference,
+    expectedAmount: deposit.amount,
+    verifiedAmount,
+  });
+
+  const previousStatus = deposit.status;
+
+  // Process atomic credit using explicit manual bank-approval authorization (NO synthetic paymentId)
+  const result = await processDepositCredit({
+    deposit,
+    paymentId: deposit.paymentId || undefined,
+    authorizedBankApproval: true,
+    adminId,
+    verificationSource: evidence.source,
+  });
+
+  // Enrich deposit with review metadata
+  const updatedDeposit = await Deposit.findById(depositId);
+  if (updatedDeposit) {
+    updatedDeposit.status = 'COMPLETED';
+    updatedDeposit.reviewedBy = adminId;
+    updatedDeposit.reviewedAt = new Date();
+    if (adminNotes) updatedDeposit.adminNotes = String(adminNotes).trim();
+    updatedDeposit.metadata = {
+      ...updatedDeposit.metadata,
+      verificationSource: evidence.source,
+      settlementEvidenceType: 'MANUAL_ADMIN_ATTESTATION',
+      externalBankVerified: false,
+      bankVerifiedAt: new Date(),
+    };
+    if (!Array.isArray(updatedDeposit.statusHistory)) {
+      updatedDeposit.statusHistory = [];
+    }
+    updatedDeposit.statusHistory.push({
+      status: 'COMPLETED',
+      changedBy: adminId,
+      changedAt: new Date(),
+      notes: adminNotes
+        ? `${String(adminNotes).trim()} (Verified via: ${evidence.source})`
+        : `Approved by administrator upon bank verification (${evidence.source})`,
+    });
+    if (typeof updatedDeposit.save === 'function') {
+      await updatedDeposit.save();
+    }
+  }
+
+  // Record append-only audit log without swallowing persistence failures
+  await persistAuditLog({
+    entityType: 'Deposit',
+    entityId: deposit._id,
+    operationReference: deposit.depositReference,
+    action: 'DEPOSIT_APPROVE_CREDIT',
+    performedBy: adminId,
+    decision: 'APPROVE_DEPOSIT',
+    reason: adminNotes
+      ? `Verified via ${evidence.source}: ${String(adminNotes).trim()}`
+      : `Administrator verified bank transfer via ${evidence.source}`,
+    stateBefore: { status: previousStatus, amount: deposit.amount },
+    stateAfter: {
+      status: 'COMPLETED',
+      amount: deposit.amount,
+      verificationSource: evidence.source,
+      creditedAt: new Date(),
+    },
+  });
+
+  return {
+    success: true,
+    message: 'Deposit approved and wallet credited successfully',
+    deposit: updatedDeposit || deposit,
+    wallet: result.wallet,
+  };
+};
+
+/**
+ * Admin: Reject a manual bank deposit (never credits wallet)
+ * @param {string|mongoose.Types.ObjectId} adminId
+ * @param {string|mongoose.Types.ObjectId} depositId
+ * @param {Object} [options]
+ * @param {string} options.reason
+ * @param {string} [options.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const rejectDepositAdmin = async (adminId, depositId, options = {}) => {
+  const reason = String(options?.reason || options?.rejectionReason || 'Rejected by administrator').trim();
+  const adminNotes = options?.adminNotes ? String(options.adminNotes).trim() : '';
+
+  const deposit = await Deposit.findById(depositId);
+  if (!deposit) {
+    const error = new Error('Deposit record not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (deposit.status === 'completed' || deposit.status === 'COMPLETED') {
+    const error = new Error('Cannot reject a deposit that has already been verified and credited');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (deposit.status === 'REJECTED' || deposit.status === 'failed') {
+    if (adminNotes && adminNotes !== deposit.adminNotes) {
+      deposit.adminNotes = adminNotes;
+      if (typeof deposit.save === 'function') await deposit.save();
+    }
+    return {
+      success: true,
+      message: 'Deposit has already been rejected',
+      deposit,
+    };
+  }
+
+  const previousStatus = deposit.status;
+
+  // Atomic update
+  const rejectedDeposit = await Deposit.findOneAndUpdate(
+    {
+      _id: depositId,
+      status: { $in: ['PENDING_VERIFICATION', 'created', 'pending', 'ON_HOLD', 'APPROVED'] },
+    },
+    {
+      $set: {
+        status: 'REJECTED',
+        reviewedBy: adminId,
+        reviewedAt: new Date(),
+        rejectionReason: reason,
+        adminNotes: adminNotes || reason,
+      },
+      $push: {
+        statusHistory: {
+          status: 'REJECTED',
+          changedBy: adminId,
+          changedAt: new Date(),
+          notes: `Rejected: ${reason}`,
+        },
+      },
+    },
+    { new: true }
+  );
+
+  // Write audit log without swallowing persistence failures
+  await persistAuditLog({
+    entityType: 'Deposit',
+    entityId: deposit._id,
+    operationReference: deposit.depositReference,
+    action: 'DEPOSIT_REJECT',
+    performedBy: adminId,
+    decision: 'REJECT_DEPOSIT',
+    reason,
+    stateBefore: { status: previousStatus },
+    stateAfter: { status: 'REJECTED', rejectionReason: reason },
+  });
+
+  return {
+    success: true,
+    message: 'Deposit rejected successfully. No wallet balance was credited.',
+    deposit: rejectedDeposit || deposit,
+  };
+};
+
+/**
+ * Admin: Mark a deposit ON_HOLD for further review
+ * @param {string|mongoose.Types.ObjectId} adminId
+ * @param {string|mongoose.Types.ObjectId} depositId
+ * @param {Object} [options]
+ * @param {string} [options.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const holdDepositAdmin = async (adminId, depositId, options = {}) => {
+  const adminNotes = String(options?.adminNotes || 'Marked on hold for manual review').trim();
+  const deposit = await Deposit.findById(depositId);
+  if (!deposit) {
+    const error = new Error('Deposit record not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (deposit.status === 'completed' || deposit.status === 'COMPLETED') {
+    const error = new Error('Cannot hold a deposit that has already been completed');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const previousStatus = deposit.status;
+  deposit.status = 'ON_HOLD';
+  deposit.adminNotes = adminNotes;
+  deposit.reviewedBy = adminId;
+  deposit.reviewedAt = new Date();
+  if (!Array.isArray(deposit.statusHistory)) deposit.statusHistory = [];
+  deposit.statusHistory.push({
+    status: 'ON_HOLD',
+    changedBy: adminId,
+    changedAt: new Date(),
+    notes: adminNotes,
+  });
+  await deposit.save();
+
+  await persistAuditLog({
+    entityType: 'Deposit',
+    entityId: deposit._id,
+    operationReference: deposit.depositReference,
+    action: 'DEPOSIT_HOLD',
+    performedBy: adminId,
+    decision: 'HOLD_DEPOSIT',
+    reason: adminNotes,
+    stateBefore: { status: previousStatus },
+    stateAfter: { status: 'ON_HOLD' },
+  });
+
+  return {
+    success: true,
+    message: 'Deposit marked on hold for further review',
+    deposit,
+  };
+};
+
+/**
+ * Admin: Process withdrawal payout by entering bank-generated UTR
+ * Strictly requires APPROVED status (PENDING requests cannot bypass approval).
+ * Transitions status to PROCESSING. Does NOT complete withdrawal!
+ * @param {string|mongoose.Types.ObjectId} adminId
+ * @param {string|mongoose.Types.ObjectId} withdrawalId
+ * @param {Object} params
+ * @param {string} params.utr
+ * @param {string} [params.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const processWithdrawalAdmin = async (adminId, withdrawalId, { utr, adminNotes } = {}) => {
+  const trimmedUtr = normalizeAndValidateUtr(utr);
+  const trimmedNotes = adminNotes ? String(adminNotes).trim() : 'Bank transfer initiated with UTR';
+
+  const existing = await Withdrawal.findById(withdrawalId);
+  if (!existing) {
+    const error = new Error('Withdrawal request not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (existing.status !== 'APPROVED') {
+    const error = new Error(
+      `Invalid state transition: Withdrawal must be APPROVED before entering PROCESSING (current status: ${existing.status})`
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  // Enforce UTR uniqueness across withdrawals
+  if (mongoose.connection?.readyState === 1 || Withdrawal.findOne !== mongoose.Model.findOne) {
+    const duplicateUtr = await Withdrawal.findOne({ utr: trimmedUtr, _id: { $ne: existing._id } });
+    if (
+      duplicateUtr &&
+      String(duplicateUtr._id) !== String(existing._id) &&
+      String(duplicateUtr.utr || '').toUpperCase() === trimmedUtr
+    ) {
+      const error = new Error('Duplicate UTR: This bank reference number is already assigned to another withdrawal');
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  const previousStatus = existing.status;
+  let processedWithdrawal = null;
+
+  if (mongoose.connection?.readyState === 1 || Withdrawal.findOneAndUpdate !== mongoose.Model.findOneAndUpdate) {
+    processedWithdrawal = await Withdrawal.findOneAndUpdate(
+      { _id: withdrawalId, status: 'APPROVED' },
+      {
+        $set: {
+          status: 'PROCESSING',
+          utr: trimmedUtr,
+          adminNotes: trimmedNotes,
+          reviewedBy: adminId,
+          reviewedAt: new Date(),
+        },
+        $push: {
+          statusHistory: {
+            status: 'PROCESSING',
+            changedBy: adminId,
+            changedAt: new Date(),
+            notes: `Bank transfer initiated. UTR: ${trimmedUtr}. ${trimmedNotes}`,
+          },
+        },
+      },
+      { new: true }
+    );
+  } else {
+    existing.status = 'PROCESSING';
+    existing.utr = trimmedUtr;
+    existing.adminNotes = trimmedNotes;
+    existing.reviewedBy = adminId;
+    existing.reviewedAt = new Date();
+    if (!Array.isArray(existing.statusHistory)) existing.statusHistory = [];
+    existing.statusHistory.push({
+      status: 'PROCESSING',
+      changedBy: adminId,
+      changedAt: new Date(),
+      notes: `Bank transfer initiated. UTR: ${trimmedUtr}. ${trimmedNotes}`,
+    });
+    if (typeof existing.save === 'function') await existing.save();
+    processedWithdrawal = existing;
+  }
+
+  if (!processedWithdrawal) {
+    const latest = await Withdrawal.findById(withdrawalId);
+    const error = new Error(
+      `Invalid state transition: Cannot process withdrawal in status ${latest?.status || 'UNKNOWN'}`
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  await persistAuditLog({
+    entityType: 'Withdrawal',
+    entityId: processedWithdrawal._id,
+    operationReference: processedWithdrawal.withdrawalReference,
+    action: 'WITHDRAWAL_PROCESS_UTR',
+    performedBy: adminId,
+    decision: 'PROCESS_WITHDRAWAL',
+    reason: `UTR entered: ${trimmedUtr}. ${trimmedNotes}`,
+    stateBefore: { status: previousStatus },
+    stateAfter: { status: 'PROCESSING', utr: trimmedUtr },
+  });
+
+  return {
+    success: true,
+    message: 'Withdrawal payout marked as PROCESSING with bank UTR. Independent verification is required to complete.',
+    withdrawal: processedWithdrawal,
+  };
+};
+
+/**
+ * Admin: Complete withdrawal after independent bank verification
+ * Strictly requires PROCESSING state and valid unique UTR.
+ * Atomically transitions status to COMPLETED and increments Wallet.totalWithdrawn exactly once.
+ * @param {string|mongoose.Types.ObjectId} adminId
+ * @param {string|mongoose.Types.ObjectId} withdrawalId
+ * @param {Object} params
+ * @param {string} [params.utr]
+ * @param {string} [params.verificationSource]
+ * @param {string} [params.bankStatementRef]
+ * @param {number} [params.verifiedAmount]
+ * @param {string} [params.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const completeWithdrawalAdmin = async (
+  adminId,
+  withdrawalId,
+  { utr, verificationSource, bankStatementRef, verifiedAmount, adminNotes } = {}
+) => {
+  const withdrawal = await Withdrawal.findById(withdrawalId);
+  if (!withdrawal) {
+    const error = new Error('Withdrawal request not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (withdrawal.status === 'COMPLETED') {
+    return {
+      success: true,
+      isAlreadyCompleted: true,
+      message: 'Withdrawal has already been marked as COMPLETED',
+      withdrawal,
+    };
+  }
+
+  if (withdrawal.status !== 'PROCESSING') {
+    const error = new Error(
+      `Invalid state transition: Cannot complete withdrawal with status ${withdrawal.status}. Payout must be in PROCESSING state.`
+    );
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (!withdrawal.utr) {
+    const error = new Error('Cannot complete withdrawal: Bank-generated UTR/reference number is missing.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const normalizedStoredUtr = normalizeAndValidateUtr(withdrawal.utr);
+  if (utr !== undefined && utr !== null && String(utr).trim() !== '') {
+    const normalizedSuppliedUtr = normalizeAndValidateUtr(utr);
+    if (normalizedSuppliedUtr !== normalizedStoredUtr) {
+      const error = new Error('Supplied UTR does not match the UTR recorded during PROCESSING');
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  const evidence = validateBankSettlementEvidence({
+    verificationSource,
+    bankStatementRef,
+    userUtr: normalizedStoredUtr,
+    operationReference: withdrawal.withdrawalReference,
+    expectedAmount: withdrawal.amount,
+    verifiedAmount,
+  });
+
+  // Enforce UTR uniqueness before completion
+  if (mongoose.connection?.readyState === 1 || Withdrawal.findOne !== mongoose.Model.findOne) {
+    const duplicateUtr = await Withdrawal.findOne({ utr: normalizedStoredUtr, _id: { $ne: withdrawal._id } });
+    if (
+      duplicateUtr &&
+      String(duplicateUtr._id) !== String(withdrawal._id) &&
+      String(duplicateUtr.utr || '').toUpperCase() === normalizedStoredUtr
+    ) {
+      const error = new Error('Duplicate UTR: Cannot complete withdrawal with a duplicate bank UTR');
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  const previousStatus = withdrawal.status;
+  const trimmedNotes = adminNotes ? String(adminNotes).trim() : 'Bank transfer attested against bank statement';
+  const completionOpKey = `WITHDRAWAL_COMPLETE-${withdrawal.withdrawalReference}`;
+
+  let session = null;
+  let ownSession = false;
+  let transactionStarted = false;
+
+  if (isTransactionSupported()) {
+    try {
+      session = await mongoose.startSession();
+      session.startTransaction();
+      transactionStarted = true;
+      ownSession = true;
+    } catch (_) {
+      session = null;
+      transactionStarted = false;
+    }
+  }
+
+  const sessionOpt = transactionStarted && session ? { session } : {};
+
+  try {
+    let completedWithdrawal = null;
+    const verifiedAt = new Date();
+
+    if (mongoose.connection?.readyState === 1 || Withdrawal.findOneAndUpdate !== mongoose.Model.findOneAndUpdate) {
+      completedWithdrawal = await Withdrawal.findOneAndUpdate(
+        {
+          _id: withdrawalId,
+          status: 'PROCESSING',
+          'metadata.totalWithdrawnIncremented': { $ne: true },
+        },
+        {
+          $set: {
+            status: 'COMPLETED',
+            payoutVerificationSource: evidence.source,
+            payoutVerifiedAt: verifiedAt,
+            payoutVerifiedBy: adminId,
+            adminNotes: trimmedNotes,
+            'metadata.totalWithdrawnIncremented': true,
+            'metadata.settlementEvidenceType': 'MANUAL_ADMIN_ATTESTATION',
+            'metadata.externalBankVerified': false,
+          },
+          $push: {
+            statusHistory: {
+              status: 'COMPLETED',
+              changedBy: adminId,
+              changedAt: verifiedAt,
+              notes: `Admin attested bank settlement (${evidence.source}). ${trimmedNotes}`,
+            },
+          },
+        },
+        { new: true, ...sessionOpt }
+      );
+    } else {
+      if (withdrawal.status === 'PROCESSING' && !withdrawal.metadata?.totalWithdrawnIncremented) {
+        withdrawal.status = 'COMPLETED';
+        withdrawal.payoutVerificationSource = evidence.source;
+        withdrawal.payoutVerifiedAt = verifiedAt;
+        withdrawal.payoutVerifiedBy = adminId;
+        withdrawal.adminNotes = trimmedNotes;
+        withdrawal.metadata = {
+          ...withdrawal.metadata,
+          totalWithdrawnIncremented: true,
+          settlementEvidenceType: 'MANUAL_ADMIN_ATTESTATION',
+          externalBankVerified: false,
+        };
+        if (!Array.isArray(withdrawal.statusHistory)) withdrawal.statusHistory = [];
+        withdrawal.statusHistory.push({
+          status: 'COMPLETED',
+          changedBy: adminId,
+          changedAt: verifiedAt,
+          notes: `Admin attested bank settlement (${evidence.source}). ${trimmedNotes}`,
+        });
+        if (typeof withdrawal.save === 'function') await withdrawal.save(sessionOpt);
+        completedWithdrawal = withdrawal;
+      }
+    }
+
+    if (!completedWithdrawal) {
+      if (ownSession && session) {
+        await session.abortTransaction();
+      }
+      const latest = await Withdrawal.findById(withdrawalId);
+      if (latest && latest.status === 'COMPLETED') {
+        return {
+          success: true,
+          isAlreadyCompleted: true,
+          message: 'Withdrawal has already been marked as COMPLETED',
+          withdrawal: latest,
+        };
+      }
+      const error = new Error(
+        `Withdrawal could not be completed (current status: ${latest?.status || 'UNKNOWN'})`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+
+    // 2. Atomically increment wallet totalWithdrawn exactly once via processedOperations guard
+    let updatedWallet = null;
+    if (mongoose.connection?.readyState === 1 || Wallet.findOneAndUpdate !== mongoose.Model.findOneAndUpdate) {
+      updatedWallet = await Wallet.findOneAndUpdate(
+        {
+          user: completedWithdrawal.user,
+          processedOperations: { $ne: completionOpKey },
+        },
+        {
+          $inc: { totalWithdrawn: completedWithdrawal.amount },
+          $addToSet: { processedOperations: completionOpKey },
+        },
+        { new: true, ...sessionOpt }
+      );
+    }
+
+    // 3. Mark original debit Transaction ledger status as completed
+    if (mongoose.connection?.readyState === 1 || Transaction.findOneAndUpdate !== mongoose.Model.findOneAndUpdate) {
+      await Transaction.findOneAndUpdate(
+        { reference: completedWithdrawal.withdrawalReference },
+        { $set: { status: 'completed' } },
+        sessionOpt
+      );
+    }
+
+    // 4. Record append-only audit log without swallowing errors
+    await persistAuditLog(
+      {
+        entityType: 'Withdrawal',
+        entityId: completedWithdrawal._id,
+        operationReference: completedWithdrawal.withdrawalReference,
+        action: 'WITHDRAWAL_COMPLETE',
+        performedBy: adminId,
+        decision: 'COMPLETE_WITHDRAWAL',
+        reason: `Verified via ${evidence.source}: ${trimmedNotes}`,
+        stateBefore: { status: previousStatus },
+        stateAfter: {
+          status: 'COMPLETED',
+          utr: normalizedStoredUtr,
+          verificationSource: evidence.source,
+          settlementEvidenceType: 'MANUAL_ADMIN_ATTESTATION',
+          walletTotalWithdrawnUpdated: Boolean(updatedWallet),
+        },
+      },
+      sessionOpt
+    );
+
+    if (transactionStarted && session && ownSession) {
+      await session.commitTransaction();
+    }
+
+    return {
+      success: true,
+      message: 'Withdrawal payout verified and marked as COMPLETED.',
+      withdrawal: completedWithdrawal,
+    };
+  } catch (error) {
+    if (ownSession && session) {
+      try {
+        await session.abortTransaction();
+      } catch (_) { }
+    }
+    throw error;
+  } finally {
+    if (ownSession && session) {
+      try {
+        await session.endSession();
+      } catch (_) { }
+    }
+  }
+};
+
+/**
+ * Admin: Mark a withdrawal ON_HOLD
+ * @param {string|mongoose.Types.ObjectId} adminId
+ * @param {string|mongoose.Types.ObjectId} withdrawalId
+ * @param {Object} [options]
+ * @param {string} [options.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const holdWithdrawalAdmin = async (adminId, withdrawalId, options = {}) => {
+  const adminNotes = String(options?.adminNotes || 'Marked on hold for administrative review').trim();
+  const withdrawal = await Withdrawal.findById(withdrawalId);
+  if (!withdrawal) {
+    const error = new Error('Withdrawal request not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (['COMPLETED', 'REJECTED', 'CANCELLED'].includes(withdrawal.status)) {
+    const error = new Error(`Cannot place withdrawal on hold when status is ${withdrawal.status}`);
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const previousStatus = withdrawal.status;
+  withdrawal.status = 'ON_HOLD';
+  withdrawal.adminNotes = adminNotes;
+  withdrawal.reviewedBy = adminId;
+  withdrawal.reviewedAt = new Date();
+
+  if (!Array.isArray(withdrawal.statusHistory)) withdrawal.statusHistory = [];
+  withdrawal.statusHistory.push({
+    status: 'ON_HOLD',
+    changedBy: adminId,
+    changedAt: new Date(),
+    notes: adminNotes,
+  });
+
+  await withdrawal.save();
+
+  await persistAuditLog({
+    entityType: 'Withdrawal',
+    entityId: withdrawal._id,
+    operationReference: withdrawal.withdrawalReference,
+    action: 'WITHDRAWAL_HOLD',
+    performedBy: adminId,
+    decision: 'HOLD_WITHDRAWAL',
+    reason: adminNotes,
+    stateBefore: { status: previousStatus },
+    stateAfter: { status: 'ON_HOLD' },
+  });
+
+  return {
+    success: true,
+    message: 'Withdrawal request placed on hold for review',
+    withdrawal,
   };
 };
 
@@ -3316,4 +4624,12 @@ export default {
   maskPayoutIdentifier,
   safeUpdateDepositMetadata,
   VALID_WITHDRAWAL_TRANSITIONS,
+  getBankTransferConfigService,
+  submitBankDepositRequest,
+  approveDepositAdmin,
+  rejectDepositAdmin,
+  holdDepositAdmin,
+  processWithdrawalAdmin,
+  completeWithdrawalAdmin,
+  holdWithdrawalAdmin,
 };
