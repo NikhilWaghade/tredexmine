@@ -120,13 +120,27 @@ export function ActivePlansSection({ userPlans = [], isLoading = false, onRefres
                     <span className="text-emerald-400 font-semibold">{daysRemaining} Days</span>
                   </div>
                   {up.dailyRoiRate > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-gray-400">Daily ROI:</span>
-                      <span className="text-purple-300 font-semibold">
-                        +{(up.dailyRoiRate * 100).toFixed(2)}% / day
-                      </span>
-                    </div>
+                    <>
+                      <div className="flex justify-between">
+                        <span className="text-gray-400">Approved Daily Rate:</span>
+                        <span className="text-purple-300 font-semibold">
+                          +{(up.dailyRoiRate * 100).toFixed(2)}% / day
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-400">Daily Earning:</span>
+                        <span className="text-emerald-400 font-semibold">
+                          ₹{Number(up.dailyEarningAmount ?? up.dailyEarning ?? (Number(up.price || 0) * Number(up.dailyRoiRate || 0))).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / day
+                        </span>
+                      </div>
+                    </>
                   )}
+                  <div className="flex justify-between">
+                    <span className="text-gray-400">Earned to Date:</span>
+                    <span className="text-emerald-300 font-semibold">
+                      ₹{Number(up.cumulativeEarning ?? up.totalVerifiedEarning ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
                 </div>
               </div>
 

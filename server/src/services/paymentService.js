@@ -7,6 +7,7 @@ import { Deposit } from '../models/Deposit.js';
 import { Transaction } from '../models/Transaction.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
 import { processDepositCredit, reconcileDepositRecord } from './walletService.js';
+import { calculateDailyEarning } from '../utils/planCalculations.js';
 import {
   processReferralRewardForPlanPurchase,
   calculateReferralReward,
@@ -245,6 +246,7 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
 
   if (!userPlan) {
     try {
+      const dailySnapshot = calculateDailyEarning(plan.price, plan.dailyRoiRate);
       const planPayload = {
         user: payment.user,
         plan: plan._id,
@@ -252,6 +254,21 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
         price: plan.price,
         durationDays: plan.durationDays,
         dailyRoiRate: plan.dailyRoiRate,
+        eligiblePrincipal: dailySnapshot.eligiblePrincipal,
+        dailyEarningAmount: dailySnapshot.dailyAmount,
+        dailyEarningPaise: dailySnapshot.dailyAmountPaise,
+        planTermSnapshot: {
+          planId: plan._id,
+          planName: plan.name,
+          price: plan.price,
+          eligiblePrincipal: dailySnapshot.eligiblePrincipal,
+          durationDays: plan.durationDays,
+          dailyRoiRate: dailySnapshot.approvedDailyRate,
+          dailyEarningAmount: dailySnapshot.dailyAmount,
+          dailyEarningPaise: dailySnapshot.dailyAmountPaise,
+          hashRate: plan.hashRate || '',
+          capturedAt: startDate,
+        },
         hashRate: plan.hashRate,
         features: plan.features,
         startDate,

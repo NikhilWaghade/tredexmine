@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { planService } from '../../services';
 import { Button } from '../../components/common';
+import { calculatePlanMetrics } from '../../utils/planCalculations';
 
 function getInitialFormData(plan) {
   if (plan) {
@@ -267,7 +268,7 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
               </label>
               <input
                 type="number"
-                step="0.001"
+                step="0.0001"
                 min="0"
                 name="dailyRoiRate"
                 value={formData.dailyRoiRate}
@@ -277,6 +278,27 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
               />
             </div>
           </div>
+
+          {(() => {
+            const preview = calculatePlanMetrics(
+              formData.price || 0,
+              formData.durationDays || 30,
+              formData.dailyRoiRate || 0
+            );
+            return (
+              <div className="p-3 rounded-xl bg-purple-950/30 border border-purple-800/40 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-300">
+                <span>
+                  Daily Rate: <strong className="text-emerald-400">+{preview.dailyPercentage.toFixed(2)}%</strong>
+                </span>
+                <span>
+                  Daily Earning: <strong className="text-emerald-400">₹{preview.dailyAmount.toFixed(2)}/day</strong>
+                </span>
+                <span>
+                  Indicative {preview.durationDays}-Day Total: <strong className="text-purple-300">₹{preview.illustrativeTotal.toFixed(2)}</strong>
+                </span>
+              </div>
+            );
+          })()}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>

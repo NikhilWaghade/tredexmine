@@ -339,9 +339,17 @@ export const getActiveInvestmentsAdmin = async (options = {}) => {
       ? Math.max(0, Math.ceil((new Date(p.endDate).getTime() - now.getTime()) / (1000 * 60 * 60 * 24)))
       : 0;
 
-    const dailyYield = doc.price && doc.durationDays
-      ? Math.round((doc.price * (doc.dailyRoiRate || 1) / 100) * 100) / 100
-      : 0;
+    let dailyYield = 0;
+    if (doc.dailyYield !== undefined) {
+      dailyYield = Number(doc.dailyYield);
+    } else if (doc.dailyEarningAmount !== undefined) {
+      dailyYield = Number(doc.dailyEarningAmount);
+    } else if (doc.price) {
+      const rawRate = Number(doc.dailyRoiRate ?? 0);
+      // Support both decimal dailyRoiRate (e.g. 0.01 = 1%/day) and legacy percentage fixtures (e.g. 1.0 = 1%)
+      const decimalRate = rawRate >= 0.5 ? rawRate / 100 : rawRate;
+      dailyYield = Math.round(Math.round(Number(doc.price) * 100) * decimalRate) / 100;
+    }
 
     return {
       ...doc,
@@ -354,8 +362,8 @@ export const getActiveInvestmentsAdmin = async (options = {}) => {
       durationDays: doc.durationDays,
       totalDuration: `${doc.durationDays || 30} Days`,
       dailyRoiRate: doc.dailyRoiRate,
-      dailyYield: doc.dailyYield !== undefined ? doc.dailyYield : dailyYield,
-      dailyEarning: doc.dailyYield !== undefined ? doc.dailyYield : dailyYield,
+      dailyYield,
+      dailyEarning: dailyYield,
       remainingDays,
       isExpired: remainingDays === 0 && Boolean(doc.endDate),
       isOrphaned: !doc.user || !doc.user.name,

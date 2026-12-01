@@ -208,7 +208,7 @@ const assertNotTestToLiveDeposit = (deposit, wallet = null) => {
  * Persist an immutable financial AuditLog record without swallowing database errors.
  * Skips only in disconnected unit-test environments where Mongoose is not connected and AuditLog.create is unstubbed.
  */
-const persistAuditLog = async (auditData, sessionOpt = {}) => {
+export const persistAuditLog = async (auditData, sessionOpt = {}) => {
   const safeReason = String(auditData.reason || 'Administrative financial operation').trim();
   const normalizedData = {
     ...auditData,

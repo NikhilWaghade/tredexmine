@@ -4,6 +4,7 @@ import { UserPlan } from '../models/UserPlan.js';
 import { Wallet } from '../models/Wallet.js';
 import { Transaction } from '../models/Transaction.js';
 import { getWalletByUserId } from './walletService.js';
+import { calculateDailyEarning } from '../utils/planCalculations.js';
 
 /**
  * Get all active plans sorted by sortOrder and createdAt
@@ -228,6 +229,7 @@ export const purchasePlan = async (userId, planId, options = {}) => {
     const endDate = new Date(startDate.getTime() + durationMs);
 
     // 10. Create UserPlan record snapshot
+    const dailySnapshot = calculateDailyEarning(plan.price, plan.dailyRoiRate);
     const userPlanData = {
       user: userId,
       plan: plan._id,
@@ -235,6 +237,21 @@ export const purchasePlan = async (userId, planId, options = {}) => {
       price: plan.price,
       durationDays: plan.durationDays,
       dailyRoiRate: plan.dailyRoiRate,
+      eligiblePrincipal: dailySnapshot.eligiblePrincipal,
+      dailyEarningAmount: dailySnapshot.dailyAmount,
+      dailyEarningPaise: dailySnapshot.dailyAmountPaise,
+      planTermSnapshot: {
+        planId: plan._id,
+        planName: plan.name,
+        price: plan.price,
+        eligiblePrincipal: dailySnapshot.eligiblePrincipal,
+        durationDays: plan.durationDays,
+        dailyRoiRate: dailySnapshot.approvedDailyRate,
+        dailyEarningAmount: dailySnapshot.dailyAmount,
+        dailyEarningPaise: dailySnapshot.dailyAmountPaise,
+        hashRate: plan.hashRate || '',
+        capturedAt: startDate,
+      },
       hashRate: plan.hashRate,
       features: plan.features,
       startDate,

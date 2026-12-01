@@ -10,3 +10,6 @@ export { default as referralService } from './referralService.js';
 export * from './paymentService.js';
 export { default as paymentService } from './paymentService.js';
 
+export * from './dailyEarningService.js';
+export { default as dailyEarningService } from './dailyEarningService.js';
+

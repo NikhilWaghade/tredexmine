@@ -1,63 +1,101 @@
 /**
  * Investment Plan Yield Calculation Utility (Single Source of Truth)
  *
- * Implements a simple, non-compounding mathematical model:
- * - Default duration: 30 Days
- * - Illustrative total return: 100% of original investment over duration
- * - Daily illustrative percentage: 100 / durationDays (e.g. 100 / 30 = 3.333333% => 3.33%)
- * - Daily illustrative amount: price * (100 / durationDays) / 100
+ * Uses exact integer-paise arithmetic matching the backend calculation model:
+ * - eligiblePrincipalPaise = round(price * 100)
+ * - dailyAmountPaise = round(eligiblePrincipalPaise * approvedDailyRate)
+ * - illustrativeTotalPaise = dailyAmountPaise * durationDays
  *
  * IMPORTANT LEGAL & FINANCIAL SAFETY DISCLOSURE:
- * This is a mathematical illustration, not evidence of actual mining revenue,
- * a guarantee of profit, or a promised dividend. Actual cryptocurrency mining output
- * fluctuates dynamically with global network difficulty, block rewards, and node uptime.
+ * Displayed rates and indicative amounts reflect the approved plan configuration
+ * only and are not a guarantee of profit or fixed mining dividends. Actual returns
+ * are recorded only when settled onto the verified ledger.
  */
 
 export const PLAN_RISK_DISCLOSURE =
-  'Mathematical illustration only. Cryptocurrency mining returns depend on network difficulty, block rewards, and operational uptime, and are not guaranteed.';
+  'Indicative calculation based on approved plan terms. Cryptocurrency mining outputs depend on network difficulty and operational uptime, and are not guaranteed.';
+
+export const toPaise = (amount) => {
+  const numeric = Number(amount);
+  if (!Number.isFinite(numeric)) return 0;
+  return Math.round(numeric * 100);
+};
+
+export const fromPaise = (paise) => {
+  const numeric = Number(paise);
+  if (!Number.isFinite(numeric)) return 0;
+  return Math.round(numeric) / 100;
+};
+
+export const normalizeDailyRate = (rawRate) => {
+  const numeric = Number(rawRate);
+  if (!Number.isFinite(numeric) || numeric < 0) return 0;
+  return numeric;
+};
 
 /**
- * Dynamically calculate illustrative return metrics for any investment plan
+ * Dynamically calculate approved plan metrics from authoritative plan terms.
+ * Supports both positional `(price, durationDays, dailyRoiRate)` and object
+ * `{ price, durationDays, dailyRoiRate }` arguments.
  *
- * @param {number|string} price - Authoritative plan investment amount
- * @param {number|string} [durationDays=30] - Plan contract duration in days
+ * @param {number|string|Object} priceOrPlan
+ * @param {number|string} [durationDays=30]
+ * @param {number|string} [dailyRoiRate=0]
  * @returns {Object} Calculated metrics
  */
-export const calculatePlanMetrics = (price, durationDays = 30) => {
-  const numPrice = Number(price) || 0;
-  const days = Number(durationDays) || 30;
+export const calculatePlanMetrics = (priceOrPlan, durationDays = 30, dailyRoiRate = 0) => {
+  let rawPrice = priceOrPlan;
+  let rawDays = durationDays;
+  let rawRate = dailyRoiRate;
 
-  // Daily percentage: (100 / days)
-  const dailyPercentageExact = days > 0 ? 100 / days : 0;
-  const dailyPercentageFormatted = Number(dailyPercentageExact.toFixed(2)); // 3.33%
+  if (priceOrPlan && typeof priceOrPlan === 'object') {
+    rawPrice = priceOrPlan.eligiblePrincipal ?? priceOrPlan.price ?? 0;
+    rawDays = priceOrPlan.durationDays ?? 30;
+    rawRate = priceOrPlan.dailyRoiRate ?? 0;
+  }
 
-  // Daily amount: price * (100 / days) / 100 => price / days
-  const dailyAmount = days > 0 ? Math.round((numPrice / days) * 100) / 100 : 0;
+  const principalPaise = Math.max(0, toPaise(rawPrice));
+  const principal = fromPaise(principalPaise);
+  const parsedDays = parseInt(rawDays, 10);
+  const days = Number.isInteger(parsedDays) && parsedDays > 0 ? parsedDays : 30;
+  const approvedDailyRate = normalizeDailyRate(rawRate);
 
-  // Illustrative 30-Day Total return (excluding principal): dailyAmount * days
-  const illustrativeTotal = Math.round(dailyAmount * days * 100) / 100;
+  const dailyPercentageExact = approvedDailyRate * 100;
+  const dailyPercentage = Number(dailyPercentageExact.toFixed(2));
 
-  // Original Principal
-  const principal = numPrice;
+  const dailyAmountPaise = Math.max(0, Math.round(principalPaise * approvedDailyRate));
+  const dailyAmount = fromPaise(dailyAmountPaise);
 
-  // Total illustrative amount if principal is separately returned
-  const totalWithPrincipal = Math.round((illustrativeTotal + principal) * 100) / 100;
+  const illustrativeTotalPaise = dailyAmountPaise * days;
+  const illustrativeTotal = fromPaise(illustrativeTotalPaise);
+
+  const totalWithPrincipalPaise = illustrativeTotalPaise + principalPaise;
+  const totalWithPrincipal = fromPaise(totalWithPrincipalPaise);
 
   return {
-    price: numPrice,
+    price: principal,
+    eligiblePrincipal: principal,
+    eligiblePrincipalPaise: principalPaise,
     durationDays: days,
-    dailyPercentage: dailyPercentageFormatted,
+    dailyRoiRate: approvedDailyRate,
+    approvedDailyRate,
+    dailyPercentage,
     dailyPercentageExact,
     dailyAmount,
+    dailyAmountPaise,
     illustrativeTotal,
+    illustrativeTotalPaise,
     principal,
     totalWithPrincipal,
+    totalWithPrincipalPaise,
     disclosure: PLAN_RISK_DISCLOSURE,
   };
 };
 
 export default {
   PLAN_RISK_DISCLOSURE,
+  toPaise,
+  fromPaise,
+  normalizeDailyRate,
   calculatePlanMetrics,
 };
-

@@ -7,6 +7,7 @@ import {
   getAllReferralsAdmin,
   getAllPaymentsAdmin,
 } from '../services/adminService.js';
+import { runDailyEarningsBatch } from '../services/dailyEarningService.js';
 
 export const getAdminOverviewController = async (req, res, next) => {
   try {
@@ -105,6 +106,29 @@ export const getAllPaymentsAdminController = async (req, res, next) => {
   }
 };
 
+export const processDailyEarningsAdminController = async (req, res, next) => {
+  try {
+    const { earningDate, batchSize } = req.body || {};
+    if (earningDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(earningDate))) {
+      return res.status(400).json({
+        success: false,
+        message: 'earningDate must be in YYYY-MM-DD format',
+      });
+    }
+    const result = await runDailyEarningsBatch({
+      earningDate: earningDate ? String(earningDate).trim() : undefined,
+      batchSize,
+      actorId: req.user._id,
+    });
+    return res.status(200).json({
+      success: true,
+      data: result,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getAdminOverviewController,
   getAllUsersAdminController,
@@ -113,4 +137,5 @@ export default {
   getAllDepositsAdminController,
   getAllReferralsAdminController,
   getAllPaymentsAdminController,
+  processDailyEarningsAdminController,
 };

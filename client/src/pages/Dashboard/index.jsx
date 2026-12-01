@@ -1,8 +1,8 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../../context';
 import { dashboardService, planService, walletService } from '../../services';
-import { Container, Button, Card, SectionHeader } from '../../components/common';
+import { Container, Button, Card } from '../../components/common';
 import { ROUTES } from '../../constants';
 
 // Pure date formatting helpers
@@ -41,23 +41,64 @@ function formatINR(val) {
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency: 'INR',
+    minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(num);
 }
+
+const STATUS_BADGE_CLASSES = {
+  POSTED: 'bg-emerald-950/60 border-emerald-800/40 text-emerald-400',
+  VERIFIED: 'bg-emerald-950/60 border-emerald-800/40 text-emerald-400',
+  PENDING: 'bg-amber-950/60 border-amber-800/40 text-amber-300',
+  FAILED: 'bg-rose-950/60 border-rose-800/40 text-rose-300',
+  REVERSED: 'bg-slate-800/80 border-slate-600/40 text-slate-300',
+};
 
 export function DashboardPage() {
   const { user, wallet: contextWallet, isAuthenticated, isLoading: isAuthLoading, openAuthModal, refreshWallet } = useAuth();
 
   const [dashboardData, setDashboardData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState(null);
+  const [refreshWarning, setRefreshWarning] = useState(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
+  const isMountedRef = useRef(true);
+  const hasLoadedOnceRef = useRef(false);
+  const loadedUserIdRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const userRef = useRef(user);
+  const contextWalletRef = useRef(contextWallet);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    contextWalletRef.current = contextWallet;
+  }, [contextWallet]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Consolidated and resilient data fetch using existing authenticated APIs
-  const reloadDashboard = useCallback(async () => {
-    if (!isAuthenticated) return;
-    setLoading(true);
-    setError(null);
+  const reloadDashboard = useCallback(async ({ isBackground = false } = {}) => {
+    if (!isAuthenticated || inFlightRef.current) return;
+    inFlightRef.current = true;
+
+    const currentUserId = String(userRef.current?.id || userRef.current?._id || '');
+    const isSameUser = Boolean(currentUserId && loadedUserIdRef.current === currentUserId);
+    const showInitialSpinner = (!hasLoadedOnceRef.current || !isSameUser) && !isBackground;
+    if (showInitialSpinner) {
+      setLoading(true);
+    } else {
+      setIsRefreshing(true);
+    }
 
     try {
       // Parallel fetch from authenticated backend APIs
@@ -68,33 +109,34 @@ export function DashboardPage() {
         walletService.getTransactions({ limit: 15 }),
       ]);
 
+      if (!isMountedRef.current) return;
+
       let consolidatedData = null;
       if (dashResult.status === 'fulfilled' && dashResult.value?.success && dashResult.value?.data) {
         consolidatedData = dashResult.value.data;
       }
 
-      // 1. Active plans: derive from active-plan API or consolidated dashboard
+      // 1. Active plans: use backend dashboard snapshot first, falling back to /plans/my/active only if needed
       let activePlansList = consolidatedData?.activePlans?.plans || [];
-      let activePlansCount = consolidatedData?.activePlans?.count || activePlansList.length;
+      let activePlansCount = consolidatedData?.activePlans?.count ?? activePlansList.length;
 
-      if (activePlansResult.status === 'fulfilled' && activePlansResult.value?.success) {
+      if (activePlansList.length === 0 && activePlansResult.status === 'fulfilled' && activePlansResult.value?.success) {
         const rawPlans = activePlansResult.value.userPlans || [];
         activePlansCount = activePlansResult.value.count ?? rawPlans.length;
         const nowMs = Date.now();
         activePlansList = rawPlans.map((p) => {
-          const startMs = p.startDate ? new Date(p.startDate).getTime() : (p.createdAt ? new Date(p.createdAt).getTime() : nowMs);
-          const endMs = p.endDate ? new Date(p.endDate).getTime() : startMs + (p.durationDays || 30) * 86400000;
+          const endMs = p.endDate ? new Date(p.endDate).getTime() : nowMs;
           const calcRemaining = Math.max(0, Math.ceil((endMs - nowMs) / (1000 * 60 * 60 * 24)));
-          const dailyRoi = Number(p.dailyRoiRate || 0.01);
-          const dailyEarning = p.price && dailyRoi ? Math.round(p.price * dailyRoi * 100) / 100 : 0;
+          const dailyRoi = Number(p.dailyRoiRate || 0);
+          const dailyEarning = p.dailyEarningAmount != null
+            ? Number(p.dailyEarningAmount)
+            : (p.dailyEarning != null ? Number(p.dailyEarning) : (p.price && dailyRoi ? Math.round(Math.round(Number(p.price) * 100) * dailyRoi) / 100 : 0));
           const durationDays = p.durationDays || 30;
-          const elapsedDays = Math.min(durationDays, Math.max(0, Math.floor((nowMs - startMs) / 86400000)));
-          const calculatedVerifiedEarning = (p.totalVerifiedEarning != null && Number(p.totalVerifiedEarning) > 0)
-            ? Number(p.totalVerifiedEarning)
-            : Math.round(elapsedDays * dailyEarning * 100) / 100;
+          const verifiedTotal = Number(p.cumulativeEarning ?? p.totalVerifiedEarning ?? 0);
 
           return {
             id: p._id || p.id,
+            subscriptionId: String(p._id || p.id),
             planId: p.plan,
             name: p.planName || p.name || 'Mining Plan',
             planName: p.planName || p.name || 'Mining Plan',
@@ -105,20 +147,23 @@ export function DashboardPage() {
             totalDuration: `${durationDays} Days`,
             dailyRoiRate: dailyRoi,
             dailyEarning,
+            dailyEarningAmount: dailyEarning,
             hashRate: p.hashRate || 'Standard',
             features: p.features || [],
             startDate: p.startDate,
             endDate: p.endDate,
             status: p.status || 'active',
             remainingDays: p.remainingDays ?? calcRemaining,
-            totalVerifiedEarning: calculatedVerifiedEarning,
+            cumulativeEarning: verifiedTotal,
+            totalVerifiedEarning: verifiedTotal,
           };
         });
       }
 
-      // 2. Wallet balance: derive from wallet API or consolidated dashboard
+      // 2. Wallet balance: derive strictly from backend APIs
+      const latestContextWallet = contextWalletRef.current;
       let walletData = consolidatedData?.wallet || {
-        balance: contextWallet?.balance != null ? Number(contextWallet.balance) : 0,
+        balance: latestContextWallet?.balance != null ? Number(latestContextWallet.balance) : 0,
         currency: 'INR',
         planIncome: 0,
         referralIncome: 0,
@@ -128,9 +173,15 @@ export function DashboardPage() {
           ...walletData,
           ...walletResult.value.wallet,
         };
-        window.dispatchEvent(new CustomEvent('wallet:updated', { detail: walletResult.value.wallet }));
-      } else if (consolidatedData?.wallet) {
-        window.dispatchEvent(new CustomEvent('wallet:updated', { detail: consolidatedData.wallet }));
+      }
+
+      // Sync Navbar/AuthContext wallet badge only when values differ (no self-listening loop)
+      if (
+        latestContextWallet == null ||
+        Number(latestContextWallet.balance) !== Number(walletData.balance) ||
+        Number(latestContextWallet.planIncome) !== Number(walletData.planIncome)
+      ) {
+        window.dispatchEvent(new CustomEvent('wallet:updated', { detail: walletData }));
       }
 
       // 3. Transactions: derive from transaction API or consolidated dashboard
@@ -147,161 +198,133 @@ export function DashboardPage() {
         }));
       }
 
-      // 4. Honest verified earnings: derived strictly from verified ledger records & active plans
+      // 4. Honest backend-confirmed earnings (zero client-side fabrication)
       const earningsData = consolidatedData?.earnings || {
         today: 0,
+        todayDailyEarnings: 0,
         total: 0,
+        totalCumulativeEarnings: 0,
+        totalSuccessfullySettledEarnings: 0,
+        dailyHistoryTotal: 0,
+        settledPlanIncome: Number(walletData.planIncome || 0),
+        settledReferralIncome: Number(walletData.referralIncome || 0),
         currency: 'INR',
         status: 'not_configured',
         isConfigured: false,
-        message: 'Automated income distribution ledger is not configured. No verified earnings records exist.',
+        message: 'No verified daily earnings have been posted yet.',
       };
 
-      // 5. Purchased plans & cumulative verified earnings calculation
       const purchasedPlansList = (consolidatedData?.purchasedPlans && consolidatedData.purchasedPlans.length > 0)
-        ? consolidatedData.purchasedPlans.map((p) => {
-            const startMs = p.startDate ? new Date(p.startDate).getTime() : (p.purchaseDate ? new Date(p.purchaseDate).getTime() : Date.now());
-            const durationDays = p.durationDays || 30;
-            const elapsedDays = Math.min(durationDays, Math.max(0, Math.floor((Date.now() - startMs) / 86400000)));
-            const dailyEarning = Number(p.dailyEarning || 0);
-            const calculatedEarning = Math.round(elapsedDays * dailyEarning * 100) / 100;
-            return {
-              ...p,
-              totalVerifiedEarning: (p.totalVerifiedEarning != null && Number(p.totalVerifiedEarning) > 0)
-                ? Number(p.totalVerifiedEarning)
-                : calculatedEarning,
-            };
-          })
+        ? consolidatedData.purchasedPlans
         : activePlansList;
 
-      const planVerifiedTotal = purchasedPlansList.reduce(
-        (sum, p) => sum + Number(p.totalVerifiedEarning || 0),
-        0
-      );
-      const planTodayEarning = activePlansList.reduce((sum, p) => {
-        if (p.status === 'active' && (p.remainingDays == null || p.remainingDays > 0)) {
-          return sum + Number(p.dailyEarning || 0);
-        }
-        return sum;
-      }, 0);
-
-      const resolvedTotalEarnings = Math.max(Number(earningsData.total || 0), planVerifiedTotal);
-      const resolvedTodayEarnings = Math.max(Number(earningsData.today || 0), planTodayEarning);
-      const hasVerifiedLedger = earningsData.isConfigured || planVerifiedTotal > 0 || resolvedTotalEarnings > 0;
-
-      const finalizedEarnings = {
-        ...earningsData,
-        today: Math.round(resolvedTodayEarnings * 100) / 100,
-        total: Math.round(resolvedTotalEarnings * 100) / 100,
-        isConfigured: hasVerifiedLedger,
-        status: hasVerifiedLedger ? 'verified' : (earningsData.status || 'not_configured'),
+      // 5. Persisted daily earnings history & summary strictly from backend
+      const dailyEarningsList = Array.isArray(consolidatedData?.dailyEarningsHistory)
+        ? consolidatedData.dailyEarningsHistory
+        : [];
+      const dailyEarningsSummary = consolidatedData?.dailyEarningsSummary || {
+        totalPostedCount: dailyEarningsList.filter((d) => d.status === 'POSTED').length,
+        totalEntriesCount: dailyEarningsList.length,
+        totalSuccessfullyEarned: Number(earningsData.dailyHistoryTotal ?? earningsData.totalCumulativeEarnings ?? 0),
+        todayDailyEarnings: Number(earningsData.todayDailyEarnings ?? earningsData.today ?? 0),
+        nearestRemainingDays: activePlansList.reduce(
+          (minDays, p) => (minDays === null ? (p.remainingDays ?? 0) : Math.min(minDays, p.remainingDays ?? 0)),
+          null
+        ) ?? 0,
       };
 
-      // 6. Daily earnings history (synthesized chronologically if no raw transaction entries exist yet)
-      let dailyEarningsList = consolidatedData?.dailyEarningsHistory || [];
-      if (dailyEarningsList.length === 0 && purchasedPlansList.length > 0) {
-        const synthesized = [];
-        const nowTime = Date.now();
-        purchasedPlansList.forEach((plan) => {
-          const startMs = plan.startDate ? new Date(plan.startDate).getTime() : nowTime;
-          const durationDays = plan.durationDays || 30;
-          const elapsedDays = Math.min(durationDays, Math.max(0, Math.floor((nowTime - startMs) / 86400000)));
-          const dailyEarning = Number(plan.dailyEarning || 0);
-
-          if (dailyEarning > 0) {
-            for (let day = 1; day <= elapsedDays; day++) {
-              const earningDate = new Date(startMs + day * 86400000);
-              synthesized.push({
-                id: `${plan.id || plan._id}_day_${day}`,
-                date: earningDate,
-                earningDate: earningDate,
-                amount: dailyEarning,
-                amountCredited: dailyEarning,
-                reference: `YLD-${String(plan.id || plan._id).slice(-6).toUpperCase()}-D${day}`,
-                transactionReference: `YLD-${String(plan.id || plan._id).slice(-6).toUpperCase()}-D${day}`,
-                status: 'completed',
-                earningStatus: 'VERIFIED',
-                description: `${plan.planName || 'Mining Plan'} Daily Yield Settlement (Day ${day})`,
-              });
-            }
-          }
-        });
-        synthesized.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-        dailyEarningsList = synthesized;
-      }
-
-      // 7. Referral summary
+      // 6. Referral summary
+      const currentUser = userRef.current;
       const referralSummaryData = consolidatedData?.referralSummary || {
-        referralCode: user?.referralCode || consolidatedData?.user?.referralCode,
+        referralCode: currentUser?.referralCode || consolidatedData?.user?.referralCode,
         totalReferrals: 0,
         rewardedReferrals: 0,
         totalRewardsEarned: Number(walletData.referralIncome || 0),
       };
 
       if (!consolidatedData && activePlansResult.status === 'rejected' && walletResult.status === 'rejected') {
-        throw new Error('Failed to load dashboard data from server.');
+        const dashErr = dashResult.status === 'rejected' ? dashResult.reason : null;
+        const apiErrMsg =
+          dashErr?.response?.data?.message ||
+          dashErr?.message ||
+          'Failed to load dashboard data from server.';
+        const err = new Error(apiErrMsg);
+        err.cause = dashErr;
+        throw err;
       }
 
+      hasLoadedOnceRef.current = true;
+      loadedUserIdRef.current = String(consolidatedData?.user?.id || consolidatedData?.user?._id || currentUserId || '');
       setDashboardData({
-        user: consolidatedData?.user || user,
+        user: consolidatedData?.user || currentUser,
         wallet: walletData,
         activePlans: {
           count: activePlansCount,
           plans: activePlansList,
         },
         purchasedPlans: purchasedPlansList,
-        earnings: finalizedEarnings,
+        earnings: earningsData,
+        dailyEarningsSummary,
         dailyEarningsHistory: dailyEarningsList,
         referralSummary: referralSummaryData,
         recentTransactions: transactionsList,
       });
       setError(null);
+      setRefreshWarning(
+        dashResult.status === 'rejected'
+          ? 'Live earnings summary is temporarily unavailable; showing available subscription and wallet records.'
+          : null
+      );
     } catch (err) {
+      if (!isMountedRef.current) return;
       console.error('[DashboardPage] Error fetching dashboard data:', err);
       const message =
         err.response?.data?.message ||
         (err.request
           ? 'Network error: Unable to contact server. Please check your internet connection.'
           : err.message || 'Failed to load user dashboard.');
-      setError(message);
+
+      if (hasLoadedOnceRef.current) {
+        setRefreshWarning(`Unable to refresh dashboard: ${message}`);
+      } else {
+        setError(message);
+      }
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      if (isMountedRef.current) {
+        setLoading(false);
+        setIsRefreshing(false);
+      }
     }
-  }, [isAuthenticated, user, contextWallet]);
+  }, [isAuthenticated]);
 
-  // Initial load & real-time refresh listener
+  // Initial load on auth resolution & explicit financial refresh listener (no wallet:updated cycle)
   useEffect(() => {
-    let isMounted = true;
-
     if (!isAuthLoading && isAuthenticated) {
-      Promise.resolve().then(() => {
-        if (isMounted) {
-          reloadDashboard();
-        }
-      });
+      reloadDashboard({ isBackground: hasLoadedOnceRef.current });
     }
 
     const handleRefresh = () => {
-      if (isMounted && isAuthenticated) {
-        reloadDashboard();
+      if (isMountedRef.current && isAuthenticated) {
+        reloadDashboard({ isBackground: true });
       }
     };
 
     window.addEventListener('minetrades:refresh', handleRefresh);
     window.addEventListener('treadex:refresh', handleRefresh);
-    window.addEventListener('wallet:updated', handleRefresh);
 
     return () => {
-      isMounted = false;
       window.removeEventListener('minetrades:refresh', handleRefresh);
       window.removeEventListener('treadex:refresh', handleRefresh);
-      window.removeEventListener('wallet:updated', handleRefresh);
     };
   }, [isAuthLoading, isAuthenticated, reloadDashboard]);
 
   // Synchronize dashboard and wallet balances
   const handleSync = async () => {
-    await Promise.allSettled([reloadDashboard(), refreshWallet()]);
+    await Promise.allSettled([
+      reloadDashboard({ isBackground: hasLoadedOnceRef.current }),
+      refreshWallet(),
+    ]);
   };
 
   const handleCopyReferral = () => {
@@ -369,7 +392,7 @@ export function DashboardPage() {
             </div>
             <h3 className="text-xl font-bold text-white mb-2">Dashboard Error</h3>
             <p className="text-sm text-gray-400 mb-6">{error}</p>
-            <Button onClick={reloadDashboard} variant="primary" size="md">
+            <Button onClick={() => reloadDashboard({ isBackground: false })} variant="primary" size="md">
               Retry Loading Dashboard
             </Button>
           </div>
@@ -383,13 +406,48 @@ export function DashboardPage() {
     wallet = { balance: 0 },
     activePlans = { count: 0, plans: [] },
     purchasedPlans = [],
-    earnings = { today: 0, total: 0, isConfigured: false },
+    earnings = {
+      today: 0,
+      todayDailyEarnings: 0,
+      total: 0,
+      totalCumulativeEarnings: 0,
+      totalSuccessfullySettledEarnings: 0,
+      dailyHistoryTotal: 0,
+      isConfigured: false,
+    },
+    dailyEarningsSummary = {
+      totalPostedCount: 0,
+      totalEntriesCount: 0,
+      totalSuccessfullyEarned: 0,
+      todayDailyEarnings: 0,
+      nearestRemainingDays: 0,
+    },
     dailyEarningsHistory = [],
     referralSummary = null,
     recentTransactions = [],
   } = dashboardData || {};
 
   const displayedPlans = purchasedPlans.length > 0 ? purchasedPlans : activePlans.plans;
+  const nearestRemainingDays =
+    dailyEarningsSummary?.nearestRemainingDays ??
+    activePlans.plans.reduce(
+      (minDays, p) => (minDays === null ? (p.remainingDays ?? 0) : Math.min(minDays, p.remainingDays ?? 0)),
+      null
+    ) ??
+    0;
+
+  // Compute exact Total Successfully Earned from POSTED daily history entries (integer paise sum)
+  const computedPostedPaise = dailyEarningsHistory.reduce((sumPaise, item) => {
+    const st = String(item.status || item.earningStatus || '').toUpperCase();
+    if (st === 'POSTED' || st === 'VERIFIED') {
+      return sumPaise + Math.round(Number(item.dailyEarningAmount ?? item.amountCredited ?? item.amount ?? 0) * 100);
+    }
+    return sumPaise;
+  }, 0);
+  const totalSuccessfullyEarned =
+    dailyEarningsSummary?.totalSuccessfullyEarned != null
+      ? Number(dailyEarningsSummary.totalSuccessfullyEarned)
+      : Math.round(computedPostedPaise) / 100;
 
   return (
     <div className="py-10 sm:py-16 flex flex-col gap-10">
@@ -438,10 +496,10 @@ export function DashboardPage() {
               className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-gray-300 hover:text-white transition-all w-full sm:w-auto"
               title="Synchronize real-time metrics"
             >
-              <svg className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <svg className={`w-3.5 h-3.5 ${loading || isRefreshing ? 'animate-spin' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
               </svg>
-              Sync Dashboard
+              {isRefreshing ? 'Syncing...' : 'Sync Dashboard'}
             </button>
 
             <Link to={ROUTES.PLANS} className="w-full sm:w-auto">
@@ -452,8 +510,22 @@ export function DashboardPage() {
           </div>
         </div>
 
-        {/* 4 Core Financial & Node Metric Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 mb-10">
+        {refreshWarning && (
+          <div className="mb-6 p-3.5 rounded-xl bg-amber-950/40 border border-amber-700/50 text-amber-200 text-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <span>{refreshWarning}</span>
+            <button
+              type="button"
+              onClick={handleSync}
+              disabled={isRefreshing}
+              className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-semibold transition-colors disabled:opacity-50"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* 5 Core Financial & Subscription Metric Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-10">
           {/* Card 1: Wallet Balance */}
           <Card className="bg-white/[0.03] border-purple-900/40 p-5 flex flex-col justify-between">
             <div>
@@ -467,7 +539,7 @@ export function DashboardPage() {
                   </svg>
                 </div>
               </div>
-              <div className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
+              <div className="text-2xl font-extrabold text-white tracking-tight">
                 {formatINR(wallet.balance)}
               </div>
             </div>
@@ -487,12 +559,12 @@ export function DashboardPage() {
             </div>
           </Card>
 
-          {/* Card 2: Active Investments Count */}
+          {/* Card 2: Active Subscriptions & Duration Remaining */}
           <Card className="bg-white/[0.03] border-purple-900/40 p-5 flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-3">
                 <span className="text-xs uppercase tracking-wider text-gray-400 font-semibold">
-                  Active Investments
+                  Active Subscriptions
                 </span>
                 <div className="w-8 h-8 rounded-lg bg-purple-950/60 border border-purple-800/40 flex items-center justify-center text-purple-400">
                   <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -500,22 +572,26 @@ export function DashboardPage() {
                   </svg>
                 </div>
               </div>
-              <div className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight flex items-baseline gap-2">
+              <div className="text-2xl font-extrabold text-white tracking-tight flex items-baseline gap-2">
                 <span>{activePlans.count}</span>
                 <span className={`text-xs font-semibold ${activePlans.count > 0 ? 'text-emerald-400' : 'text-gray-400'}`}>
-                  {activePlans.count > 0 ? 'Online' : 'Idle'}
+                  {activePlans.count > 0 ? 'Active' : 'Idle'}
                 </span>
               </div>
             </div>
-            <p className="text-[11px] text-gray-400 mt-3">Live computational mining nodes</p>
+            <p className="text-[11px] text-purple-300 mt-3 font-medium">
+              {activePlans.count > 0
+                ? `${nearestRemainingDays} Days Remaining`
+                : 'No active contract duration'}
+            </p>
           </Card>
 
-          {/* Card 3: Today's Verified Earnings */}
+          {/* Card 3: Today's Earnings */}
           <Card className="bg-white/[0.03] border-purple-900/40 p-5 flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-3">
                 <span className="text-xs uppercase tracking-wider text-gray-400 font-semibold">
-                  Today's Verified Earnings
+                  Today's Earnings
                 </span>
                 <div className="w-8 h-8 rounded-lg bg-blue-950/60 border border-blue-800/40 flex items-center justify-center text-blue-400">
                   <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -523,21 +599,45 @@ export function DashboardPage() {
                   </svg>
                 </div>
               </div>
-              <div className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-                {earnings.isConfigured ? formatINR(earnings.today) : <span className="text-gray-400 text-2xl">₹0.00</span>}
+              <div className="text-2xl font-extrabold text-white tracking-tight">
+                {formatINR(earnings.todayDailyEarnings ?? earnings.today ?? 0)}
               </div>
             </div>
             <p className="text-[11px] text-gray-400 mt-3">
-              {earnings.isConfigured ? 'Settled daily yield' : 'Automated distributions pending'}
+              {(earnings.todayDailyEarnings ?? 0) > 0
+                ? 'Posted daily plan earning'
+                : 'Awaiting today’s daily settlement'}
             </p>
           </Card>
 
-          {/* Card 4: Total Verified Earnings */}
+          {/* Card 4: Total Cumulative Earnings (POSTED Daily Earnings) */}
           <Card className="bg-white/[0.03] border-purple-900/40 p-5 flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-3">
                 <span className="text-xs uppercase tracking-wider text-gray-400 font-semibold">
-                  Total Verified Earnings
+                  Total Cumulative Earnings
+                </span>
+                <div className="w-8 h-8 rounded-lg bg-emerald-950/60 border border-emerald-800/40 flex items-center justify-center text-emerald-400">
+                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />
+                  </svg>
+                </div>
+              </div>
+              <div className="text-2xl font-extrabold text-emerald-400 tracking-tight">
+                {formatINR(earnings.totalCumulativeEarnings ?? totalSuccessfullyEarned ?? 0)}
+              </div>
+            </div>
+            <p className="text-[11px] text-gray-400 mt-3">
+              Sum of {dailyEarningsSummary?.totalPostedCount ?? 0} posted daily entries
+            </p>
+          </Card>
+
+          {/* Card 5: Total Successfully Settled Earnings (All Ledger Income) */}
+          <Card className="bg-white/[0.03] border-purple-900/40 p-5 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between mb-3">
+                <span className="text-xs uppercase tracking-wider text-gray-400 font-semibold">
+                  Total Settled Earnings
                 </span>
                 <div className="w-8 h-8 rounded-lg bg-amber-950/60 border border-amber-800/40 flex items-center justify-center text-amber-400">
                   <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -545,12 +645,12 @@ export function DashboardPage() {
                   </svg>
                 </div>
               </div>
-              <div className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
-                {earnings.isConfigured ? formatINR(earnings.total) : <span className="text-gray-400 text-2xl">₹0.00</span>}
+              <div className="text-2xl font-extrabold text-white tracking-tight">
+                {formatINR(earnings.totalSuccessfullySettledEarnings ?? earnings.total ?? 0)}
               </div>
             </div>
             <p className="text-[11px] text-gray-400 mt-3">
-              {earnings.isConfigured ? 'Cumulative ledger settlement' : 'Ledger settlement not configured'}
+              {earnings.isConfigured ? 'Verified plan + referral wallet credits' : 'No settled income credits yet'}
             </p>
           </Card>
         </div>
@@ -634,8 +734,9 @@ export function DashboardPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               {displayedPlans.map((p) => {
                 const remaining = p.remainingDays ?? 0;
-                const dailyEarningCalc = p.dailyEarning || (p.price && p.dailyRoiRate ? Math.round(p.price * p.dailyRoiRate * 100) / 100 : 0);
-                const dailyPercent = p.dailyRoiRate ? (p.dailyRoiRate * 100).toFixed(2) : '1.00';
+                const dailyEarningCalc = Number(p.dailyEarningAmount ?? p.dailyEarning ?? 0);
+                const dailyPercent = p.dailyRoiRate != null ? (Number(p.dailyRoiRate) * 100).toFixed(2) : '0.00';
+                const cumulativeEarned = Number(p.cumulativeEarning ?? p.totalVerifiedEarning ?? 0);
                 return (
                   <div
                     key={p.id}
@@ -707,19 +808,19 @@ export function DashboardPage() {
                           <span className="text-gray-200">{formatDate(p.endDate)}</span>
                         </div>
 
-                        {/* 7. Remaining Days */}
+                        {/* 7. Remaining Duration */}
                         <div>
-                          <span className="text-gray-400 block text-[11px]">Remaining Days</span>
+                          <span className="text-gray-400 block text-[11px]">Duration Remaining</span>
                           <span className="text-purple-300 font-bold">
                             {remaining > 0 ? `${remaining} Days Left` : 'Matured / Expired'}
                           </span>
                         </div>
 
-                        {/* 9. Total Verified Earning */}
+                        {/* 9. Cumulative Earned to Date */}
                         <div>
-                          <span className="text-gray-400 block text-[11px]">Total Verified Earning</span>
+                          <span className="text-gray-400 block text-[11px]">Cumulative Earned (Posted)</span>
                           <span className="text-emerald-300 font-semibold">
-                            {formatINR(p.totalVerifiedEarning || 0)}
+                            {formatINR(cumulativeEarned)}
                           </span>
                         </div>
                       </div>
@@ -775,35 +876,74 @@ export function DashboardPage() {
                   <thead className="bg-white/5 border-b border-white/10 text-gray-400 font-semibold uppercase tracking-wider text-[10px]">
                     <tr>
                       <th className="py-3 px-4">Earning Date</th>
-                      <th className="py-3 px-4">Credited Amount</th>
-                      <th className="py-3 px-4">Transaction Reference</th>
-                      <th className="py-3 px-4">Description</th>
+                      <th className="py-3 px-4">Plan &amp; Subscription</th>
+                      <th className="py-3 px-4">Daily Earning</th>
+                      <th className="py-3 px-4">Cumulative</th>
+                      <th className="py-3 px-4">Transaction / Ref</th>
                       <th className="py-3 px-4 text-center">Status</th>
+                      <th className="py-3 px-4">Timestamps</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5 text-gray-300">
-                    {dailyEarningsHistory.map((item) => (
-                      <tr key={item.id} className="hover:bg-white/[0.02] transition-colors">
-                        <td className="py-3.5 px-4 whitespace-nowrap text-gray-300 font-medium">
-                          {formatDateTime(item.earningDate || item.date)}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap font-bold text-emerald-400">
-                          +{formatINR(item.amountCredited || item.amount)}
-                        </td>
-                        <td className="py-3.5 px-4 font-mono text-[11px] text-purple-300">
-                          {item.transactionReference || item.reference || 'N/A'}
-                        </td>
-                        <td className="py-3.5 px-4 text-gray-300">
-                          {item.description || 'Verified Cloud Mining Yield'}
-                        </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap text-center">
-                          <span className="px-2.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-950/60 border border-emerald-800/40 text-emerald-400">
-                            {item.earningStatus || 'VERIFIED'}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {dailyEarningsHistory.map((item) => {
+                      const entryStatus = String(item.status || item.earningStatus || 'PENDING').toUpperCase();
+                      const isPosted = entryStatus === 'POSTED' || entryStatus === 'VERIFIED';
+                      const badgeCls = STATUS_BADGE_CLASSES[entryStatus] || STATUS_BADGE_CLASSES.PENDING;
+                      const dailyAmt = Number(item.dailyEarningAmount ?? item.amount ?? 0);
+                      return (
+                        <tr key={item.id} className="hover:bg-white/[0.02] transition-colors">
+                          <td className="py-3.5 px-4 whitespace-nowrap text-gray-200 font-medium">
+                            {item.earningDate || formatDate(item.date)}
+                          </td>
+                          <td className="py-3.5 px-4">
+                            <div className="text-white font-semibold">{item.planName || 'Mining Plan'}</div>
+                            {item.subscriptionId && (
+                              <div className="font-mono text-[10px] text-gray-400">
+                                Sub: {String(item.subscriptionId)}
+                              </div>
+                            )}
+                          </td>
+                          <td className={`py-3.5 px-4 whitespace-nowrap font-bold ${isPosted ? 'text-emerald-400' : 'text-gray-400'}`}>
+                            {isPosted ? `+${formatINR(dailyAmt)}` : formatINR(dailyAmt)}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap font-semibold text-purple-200">
+                            {isPosted && item.cumulativeEarning != null ? formatINR(item.cumulativeEarning) : '—'}
+                          </td>
+                          <td className="py-3.5 px-4 font-mono text-[11px] text-purple-300">
+                            <div>{item.transactionReference || item.reference || 'N/A'}</div>
+                            {item.transactionId && (
+                              <div className="text-[10px] text-gray-500">Tx: {String(item.transactionId)}</div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap text-center">
+                            <span className={`px-2.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${badgeCls}`}>
+                              {entryStatus}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap text-[11px] text-gray-400">
+                            <div>Created: {formatDateTime(item.createdAt || item.date)}</div>
+                            {item.postedAt && (
+                              <div className="text-emerald-400/80">Posted: {formatDateTime(item.postedAt)}</div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
+                  <tfoot className="bg-purple-950/30 border-t border-purple-800/40">
+                    <tr>
+                      <td colSpan={7} className="py-3.5 px-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+                          <span className="text-gray-300 font-medium">
+                            Total Successfully Earned = Sum of all <strong className="text-emerald-400">POSTED</strong> daily earning entries
+                          </span>
+                          <span className="text-base font-extrabold text-emerald-400">
+                            {formatINR(totalSuccessfullyEarned)}
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tfoot>
                 </table>
               </div>
             </div>

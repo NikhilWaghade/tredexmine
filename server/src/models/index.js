@@ -36,3 +36,6 @@ export { default as ReconciliationRequest } from './ReconciliationRequest.js';
 
 export * from './ReferralReward.js';
 export { default as ReferralReward } from './ReferralReward.js';
+
+export * from './DailyEarning.js';
+export { default as DailyEarning } from './DailyEarning.js';

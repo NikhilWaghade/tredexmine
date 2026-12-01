@@ -38,6 +38,21 @@ const userPlanSchema = new mongoose.Schema(
       default: 0,
       min: [0, 'Daily ROI rate cannot be negative'],
     },
+    eligiblePrincipal: {
+      type: Number,
+      min: [0, 'Eligible principal cannot be negative'],
+    },
+    dailyEarningAmount: {
+      type: Number,
+      min: [0, 'Daily earning amount cannot be negative'],
+    },
+    dailyEarningPaise: {
+      type: Number,
+      min: [0, 'Daily earning paise cannot be negative'],
+    },
+    planTermSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+    },
     hashRate: {
       type: String,
       trim: true,
