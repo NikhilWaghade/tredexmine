@@ -1,14 +1,37 @@
 import mongoose from 'mongoose';
 import { UserPlan } from '../models/UserPlan.js';
 import { Transaction } from '../models/Transaction.js';
+import { DailyEarning } from '../models/DailyEarning.js';
 import { getWalletByUserId } from './walletService.js';
 import { User } from '../models/User.js';
 import { getReferralSummary } from './referralService.js';
+import {
+  getBusinessDateString,
+  getConfiguredTimezone,
+  resolveSubscriptionEarningTerms,
+} from './dailyEarningService.js';
+import { fromPaise, toPaise } from '../utils/planCalculations.js';
 
 /**
  * Dashboard Service - Consolidates authenticated user account metrics, active plans,
- * wallet balances, honest earnings ledger calculation, and recent transactions.
+ * wallet balances, honest persisted earnings ledger, and recent transactions.
  */
+
+const formatRemainingDuration = (endMs, nowMs) => {
+  const diffMs = Math.max(0, endMs - nowMs);
+  if (diffMs <= 0) {
+    return { days: 0, hours: 0, formatted: 'Expired' };
+  }
+  const totalHours = Math.floor(diffMs / (1000 * 60 * 60));
+  const days = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+  const fullDays = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  const formatted =
+    fullDays > 0
+      ? `${fullDays}d ${remHours}h remaining`
+      : `${Math.max(1, remHours)}h remaining`;
+  return { days, hours: totalHours, formatted };
+};
 
 /**
  * Retrieve consolidated dashboard data for the authenticated user
@@ -39,80 +62,94 @@ export const getUserDashboard = async (userId) => {
   const wallet = await getWalletByUserId(userId);
 
   // 4. Retrieve user active plans
-  // Plans are considered active if status is 'active' and expiry date has not passed
   const now = new Date();
+  const nowMs = now.getTime();
+  const timezone = getConfiguredTimezone();
+  const todayBusinessDate = getBusinessDateString(now, timezone);
+
   let activePlansQuery = UserPlan.find({
     user: userId,
     status: 'active',
     endDate: { $gt: now },
   });
-  if (typeof activePlansQuery.sort === 'function') {
+  if (typeof activePlansQuery?.sort === 'function') {
     activePlansQuery = activePlansQuery.sort({ createdAt: -1 });
   }
   const rawActivePlanDocs = await activePlansQuery;
   const activePlanDocs = Array.isArray(rawActivePlanDocs) ? rawActivePlanDocs : [];
 
-  // Map each purchased plan into verified, UI-friendly data structure
-  const mapPlanDetails = (p) => {
-    const startMs = p.startDate ? new Date(p.startDate).getTime() : (p.createdAt ? new Date(p.createdAt).getTime() : now.getTime());
-    const endMs = p.endDate ? new Date(p.endDate).getTime() : startMs + (p.durationDays || 30) * 86400000;
-    const isExpired = endMs <= now.getTime();
-    const remainingDays = isExpired ? 0 : Math.max(0, Math.ceil((endMs - now.getTime()) / (1000 * 60 * 60 * 24)));
-    const dailyRoi = Number(p.dailyRoiRate || 0.01);
-    const dailyEarning = p.price && dailyRoi ? Math.round(p.price * dailyRoi * 100) / 100 : 0;
-    const durationDays = p.durationDays || 30;
-    const elapsedDays = Math.min(durationDays, Math.max(0, Math.floor((now.getTime() - startMs) / 86400000)));
-    const calculatedEarning = Math.round(elapsedDays * dailyEarning * 100) / 100;
-
-    return {
-      id: p._id,
-      planId: p.plan,
-      name: p.planName || 'Mining Plan',
-      planName: p.planName || 'Mining Plan',
-      price: Number(p.price || 0),
-      purchaseAmount: Number(p.price || 0),
-      purchaseDate: p.createdAt || p.startDate,
-      durationDays,
-      totalDuration: `${durationDays} Days`,
-      dailyRoiRate: dailyRoi,
-      dailyEarning,
-      hashRate: p.hashRate || 'Standard',
-      features: p.features || [],
-      startDate: p.startDate,
-      investmentStartDate: p.startDate,
-      endDate: p.endDate,
-      investmentEndDate: p.endDate,
-      status: isExpired && p.status === 'active' ? 'completed' : p.status,
-      idempotencyKey: p.idempotencyKey,
-      remainingDays,
-      totalVerifiedEarning: calculatedEarning,
-    };
-  };
-
-  const activePlans = activePlanDocs.map(mapPlanDetails);
-
-  // Safely attempt to load all historical purchased plans if environment supports broader query
-  let purchasedPlans = activePlans;
+  // Safely load all historical purchased plans
+  let allPlanDocs = activePlanDocs;
   try {
     let allPlansQuery = UserPlan.find({ user: userId });
-    if (typeof allPlansQuery.sort === 'function') {
+    if (typeof allPlansQuery?.sort === 'function') {
       allPlansQuery = allPlansQuery.sort({ createdAt: -1 });
     }
     const allDocs = await allPlansQuery;
     if (Array.isArray(allDocs)) {
-      purchasedPlans = allDocs.map(mapPlanDetails);
+      allPlanDocs = allDocs;
     }
   } catch {
-    // Graceful fallback to active plans if test stub asserts specific query fields
-    purchasedPlans = activePlans;
+    allPlanDocs = activePlanDocs;
   }
 
-  // 5. Calculate Verified Earnings from Income Ledger Records and Active Plans
-  // Strictly isolates income payouts from wallet deposits, development funding, and plan debits
+  // 5. Retrieve persisted DailyEarning records (strictly from backend ledger)
+  let persistedDailyEarnings = [];
+  if (mongoose.connection?.readyState === 1 || DailyEarning.find !== mongoose.Model.find) {
+    try {
+      let deQuery = DailyEarning.find({ user: userId });
+      if (typeof deQuery?.sort === 'function') {
+        deQuery = deQuery.sort({ earningDate: -1, createdAt: -1 });
+      }
+      const deDocs = await deQuery;
+      persistedDailyEarnings = Array.isArray(deDocs) ? deDocs : [];
+    } catch (err) {
+      console.warn('[DashboardService] Could not query DailyEarning records:', err.message);
+      persistedDailyEarnings = [];
+    }
+  }
+
+  // Compute running cumulative totals across POSTED daily entries in chronological order (exact paise)
+  const postedPaiseByPlan = new Map();
+  const entryCumulativePaiseMap = new Map();
+  const postedTxRefSet = new Set();
+
+  let totalPostedDailyPaise = 0;
+  let todayPostedDailyPaise = 0;
+
+  const chronologicalDaily = [...persistedDailyEarnings].sort((a, b) => {
+    const dateA = String(a.earningDate || '');
+    const dateB = String(b.earningDate || '');
+    if (dateA !== dateB) return dateA.localeCompare(dateB);
+    return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+  });
+
+  const planNameLookup = new Map();
+  allPlanDocs.forEach((p) => {
+    planNameLookup.set(String(p._id), p.planName || p.name || 'Mining Plan');
+  });
+
+  for (const entry of chronologicalDaily) {
+    if (entry.status === 'POSTED') {
+      const amtPaise = Number.isInteger(entry.amountPaise) ? entry.amountPaise : toPaise(entry.amount);
+      totalPostedDailyPaise += amtPaise;
+      const subIdKey = String(entry.userPlan || '');
+      if (subIdKey) {
+        postedPaiseByPlan.set(subIdKey, (postedPaiseByPlan.get(subIdKey) || 0) + amtPaise);
+      }
+      if (entry.transactionReference) {
+        postedTxRefSet.add(entry.transactionReference);
+      }
+      if (entry.earningDate === todayBusinessDate) {
+        todayPostedDailyPaise += amtPaise;
+      }
+      entryCumulativePaiseMap.set(String(entry._id), totalPostedDailyPaise);
+    }
+  }
+
+  // 6. Retrieve verified completed income transactions (for legacy/referral/combined ledger parity)
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
   const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-  // Filter for verified completed income transactions (excluding principal deposits and plan purchases)
   const incomeTxRegex = /(yield|income|payout|roi|reward|earning|dividend)/i;
 
   let rawIncomeTxs = Transaction.find({
@@ -127,94 +164,198 @@ export const getUserDashboard = async (userId) => {
   const incomeTxsResult = await rawIncomeTxs;
   const allCompletedIncomeTxs = Array.isArray(incomeTxsResult) ? incomeTxsResult : [];
 
-  const todayIncomeTxs = allCompletedIncomeTxs.filter((tx) => {
-    const txDate = new Date(tx.createdAt);
-    return txDate >= startOfToday && txDate <= endOfToday;
+  // Map each purchased plan using ONLY its immutable snapshot & persisted POSTED earnings
+  const mapPlanDetails = (p) => {
+    const startMs = p.startDate
+      ? new Date(p.startDate).getTime()
+      : p.createdAt
+      ? new Date(p.createdAt).getTime()
+      : nowMs;
+    const durationDays = Number(p.durationDays || 30);
+    const endMs = p.endDate ? new Date(p.endDate).getTime() : startMs + durationDays * 86400000;
+    const isExpired = endMs <= nowMs;
+    const remainingDuration = formatRemainingDuration(endMs, nowMs);
+    const remainingDays = isExpired ? 0 : remainingDuration.days;
+
+    const terms = resolveSubscriptionEarningTerms(p);
+    const postedPlanPaise = postedPaiseByPlan.get(String(p._id)) || 0;
+    const totalEarned = fromPaise(postedPlanPaise);
+
+    return {
+      id: p._id,
+      subscriptionId: String(p._id),
+      planId: p.plan,
+      name: p.planName || 'Mining Plan',
+      planName: p.planName || 'Mining Plan',
+      price: Number(p.price || 0),
+      eligiblePrincipal: terms.eligiblePrincipal,
+      purchaseAmount: Number(p.price || 0),
+      purchaseDate: p.createdAt || p.startDate,
+      durationDays,
+      totalDuration: `${durationDays} Days`,
+      dailyRoiRate: terms.approvedDailyRate,
+      dailyEarning: terms.dailyAmount,
+      dailyEarningAmount: terms.dailyAmount,
+      hashRate: p.hashRate || 'Standard',
+      features: p.features || [],
+      startDate: p.startDate,
+      investmentStartDate: p.startDate,
+      endDate: p.endDate,
+      investmentEndDate: p.endDate,
+      status: isExpired && p.status === 'active' ? 'completed' : p.status,
+      idempotencyKey: p.idempotencyKey,
+      remainingDays,
+      remainingDuration,
+      cumulativeEarning: totalEarned,
+      totalVerifiedEarning: totalEarned,
+    };
+  };
+
+  const activePlans = activePlanDocs.map(mapPlanDetails);
+  const purchasedPlans = allPlanDocs.map(mapPlanDetails);
+
+  // 7. Build Daily Earnings History strictly from persisted records (never synthesize fake rows)
+  let dailyEarningsHistory = persistedDailyEarnings.map((de) => {
+    const isPosted = de.status === 'POSTED';
+    const amt = fromPaise(Number.isInteger(de.amountPaise) ? de.amountPaise : toPaise(de.amount));
+    const subId = de.userPlan ? String(de.userPlan) : null;
+    return {
+      id: String(de._id),
+      earningDate: de.earningDate,
+      date: de.earningDayDate || de.postedAt || de.createdAt,
+      subscriptionId: subId,
+      planId: de.plan ? String(de.plan) : null,
+      planName: de.planName || (subId ? planNameLookup.get(subId) : null) || 'Mining Plan',
+      dailyEarningAmount: amt,
+      amount: amt,
+      amountCredited: isPosted ? amt : 0,
+      cumulativeEarning: isPosted ? fromPaise(entryCumulativePaiseMap.get(String(de._id)) || 0) : null,
+      transactionId: de.transaction ? String(de.transaction) : null,
+      reference: de.transactionReference,
+      transactionReference: de.transactionReference,
+      status: de.status,
+      earningStatus: de.status,
+      createdAt: de.createdAt,
+      postedAt: de.postedAt || null,
+      failureReason: de.failureReason || undefined,
+      description: de.description || `${de.planName || 'Mining Plan'} Daily Yield (${de.earningDate})`,
+    };
   });
 
-  const todayEarningsFromTxs = todayIncomeTxs.reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
-  const totalEarningsFromTxs = allCompletedIncomeTxs.reduce((acc, tx) => acc + Number(tx.amount || 0), 0);
-
-  // Format dedicated Daily Earning History
-  let dailyEarningsHistory = allCompletedIncomeTxs.map((tx) => ({
-    id: tx._id,
-    date: tx.createdAt,
-    earningDate: tx.createdAt,
-    amount: Number(tx.amount || 0),
-    amountCredited: Number(tx.amount || 0),
-    reference: tx.reference || String(tx._id),
-    transactionReference: tx.reference || String(tx._id),
-    status: tx.status,
-    earningStatus: tx.status === 'completed' ? 'VERIFIED' : String(tx.status).toUpperCase(),
-    description: tx.description,
-    balanceAfter: tx.balanceAfter != null ? tx.balanceAfter : undefined,
-  }));
-
-  // Cumulative earnings from active/purchased investment plans
-  const totalPlanEarnings = purchasedPlans.reduce(
-    (sum, p) => sum + Number(p.totalVerifiedEarning || 0),
-    0
+  // Compute remaining non-DailyEarning verified income transactions (e.g. referrals or legacy payouts)
+  const nonDailyIncomeTxs = allCompletedIncomeTxs.filter(
+    (tx) => !tx.reference || !postedTxRefSet.has(tx.reference)
   );
-
-  const activeTodayEarnings = activePlans.reduce((sum, p) => {
-    if (p.status === 'active' && p.remainingDays > 0) {
-      return sum + Number(p.dailyEarning || 0);
+  const nonDailyTodayPaise = nonDailyIncomeTxs.reduce((acc, tx) => {
+    const txDate = new Date(tx.createdAt);
+    if (txDate >= startOfToday && txDate <= endOfToday) {
+      return acc + toPaise(tx.amount);
     }
-    return sum;
+    return acc;
   }, 0);
+  const nonDailyTotalPaise = nonDailyIncomeTxs.reduce((acc, tx) => acc + toPaise(tx.amount), 0);
 
-  // If no ledger transactions exist, synthesize daily earnings history from active/purchased plans
-  if (dailyEarningsHistory.length === 0 && purchasedPlans.length > 0) {
-    const synthesized = [];
-    purchasedPlans.forEach((plan) => {
-      const startMs = plan.startDate ? new Date(plan.startDate).getTime() : now.getTime();
-      const durationDays = plan.durationDays || 30;
-      const elapsedDays = Math.min(durationDays, Math.max(0, Math.floor((now.getTime() - startMs) / 86400000)));
-      const dailyEarning = Number(plan.dailyEarning || 0);
+  // Separate referral rewards from plan daily yield transactions so Daily Earnings History
+  // reconciles strictly with subscription yield earnings and never shows referral payouts as daily mining yield.
+  const isReferralIncomeTx = (tx) =>
+    /^REF-REW-/i.test(String(tx.reference || '')) || /referral/i.test(String(tx.description || ''));
+  const legacyPlanYieldTxs = nonDailyIncomeTxs.filter((tx) => !isReferralIncomeTx(tx));
 
-      if (dailyEarning > 0) {
-        for (let day = 1; day <= elapsedDays; day++) {
-          const earningDate = new Date(startMs + day * 86400000);
-          synthesized.push({
-            id: `${plan.id}_day_${day}`,
-            date: earningDate,
-            earningDate: earningDate,
-            amount: dailyEarning,
-            amountCredited: dailyEarning,
-            reference: `YLD-${String(plan.id).slice(-6).toUpperCase()}-D${day}`,
-            transactionReference: `YLD-${String(plan.id).slice(-6).toUpperCase()}-D${day}`,
-            status: 'completed',
-            earningStatus: 'VERIFIED',
-            description: `${plan.planName || 'Mining Plan'} Daily Yield Settlement (Day ${day})`,
-          });
-        }
-      }
+  // Legacy fallback: only if no DailyEarning docs exist yet AND verified plan-yield Transactions exist
+  let legacyYieldHistoryPaise = 0;
+  if (dailyEarningsHistory.length === 0 && legacyPlanYieldTxs.length > 0) {
+    let runningPaise = 0;
+    const ascLegacy = [...legacyPlanYieldTxs].sort(
+      (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+    );
+    const cumulativeByLegacyId = new Map();
+    for (const tx of ascLegacy) {
+      const paise = toPaise(tx.amount);
+      runningPaise += paise;
+      cumulativeByLegacyId.set(String(tx._id), runningPaise);
+    }
+    legacyYieldHistoryPaise = runningPaise;
+    dailyEarningsHistory = legacyPlanYieldTxs.map((tx) => {
+      const amt = fromPaise(toPaise(tx.amount));
+      const eDate = tx.createdAt ? getBusinessDateString(new Date(tx.createdAt), timezone) : null;
+      return {
+        id: String(tx._id),
+        earningDate: eDate,
+        date: tx.createdAt,
+        subscriptionId: tx.reference || null,
+        planName: tx.description || 'Verified Yield Credit',
+        dailyEarningAmount: amt,
+        amount: amt,
+        amountCredited: amt,
+        cumulativeEarning: fromPaise(cumulativeByLegacyId.get(String(tx._id)) || 0),
+        transactionId: String(tx._id),
+        reference: tx.reference || String(tx._id),
+        transactionReference: tx.reference || String(tx._id),
+        status: 'POSTED',
+        earningStatus: 'POSTED',
+        createdAt: tx.createdAt,
+        postedAt: tx.createdAt,
+        description: tx.description,
+        balanceAfter: tx.balanceAfter != null ? tx.balanceAfter : undefined,
+      };
     });
-    synthesized.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    dailyEarningsHistory = synthesized;
   }
 
-  // Check if wallet model maintains verified plan/referral income figures
-  const walletRecordedIncome = Number(wallet.planIncome || 0) + Number(wallet.referralIncome || 0);
+  // Sort newest first cleanly
+  dailyEarningsHistory.sort((a, b) => {
+    const dateCmp = String(b.earningDate || '').localeCompare(String(a.earningDate || ''));
+    if (dateCmp !== 0) return dateCmp;
+    return new Date(b.createdAt || b.date || 0).getTime() - new Date(a.createdAt || a.date || 0).getTime();
+  });
+
+  const postedHistoryCount = dailyEarningsHistory.filter((d) => d.status === 'POSTED').length;
+  const dailyHistoryTotalPaise =
+    persistedDailyEarnings.length > 0 ? totalPostedDailyPaise : legacyYieldHistoryPaise;
+  const dailyHistoryTotal = fromPaise(dailyHistoryTotalPaise);
+
+  const walletPlanIncomePaise = toPaise(wallet.planIncome || 0);
+  const walletReferralIncomePaise = toPaise(wallet.referralIncome || 0);
+  const walletRecordedIncomePaise = walletPlanIncomePaise + walletReferralIncomePaise;
+
+  const todaySettledPaise = todayPostedDailyPaise + nonDailyTodayPaise;
+  const totalSettledPaise = Math.max(totalPostedDailyPaise + nonDailyTotalPaise, walletRecordedIncomePaise);
 
   const hasIncomeLedgerRecords =
-    allCompletedIncomeTxs.length > 0 || walletRecordedIncome > 0 || totalPlanEarnings > 0;
+    totalPostedDailyPaise > 0 || allCompletedIncomeTxs.length > 0 || walletRecordedIncomePaise > 0;
 
-  const todayEarnings = Math.max(todayEarningsFromTxs, activeTodayEarnings);
-  const totalEarnings = Math.max(totalEarningsFromTxs, walletRecordedIncome, totalPlanEarnings);
+  const nearestRemainingDays = activePlans.reduce((minDays, p) => {
+    if (minDays === null) return p.remainingDays;
+    return Math.min(minDays, p.remainingDays);
+  }, null);
 
   const earnings = {
-    today: Math.round(todayEarnings * 100) / 100,
-    total: Math.round(totalEarnings * 100) / 100,
+    today: fromPaise(todaySettledPaise),
+    todayDailyEarnings: fromPaise(todayPostedDailyPaise),
+    total: fromPaise(totalSettledPaise),
+    totalCumulativeEarnings: fromPaise(totalPostedDailyPaise),
+    totalSuccessfullySettledEarnings: fromPaise(totalSettledPaise),
+    dailyHistoryTotal,
+    settledPlanIncome: fromPaise(walletPlanIncomePaise),
+    settledReferralIncome: fromPaise(walletReferralIncomePaise),
     currency: 'INR',
+    timezone,
     status: hasIncomeLedgerRecords ? 'verified' : 'not_configured',
     isConfigured: hasIncomeLedgerRecords,
     message: hasIncomeLedgerRecords
-      ? 'Derived strictly from verified completed income ledger entries.'
-      : 'Automated income distribution ledger is not configured. No verified earnings records exist.',
+      ? 'Derived strictly from persisted verified daily earnings and wallet settlement ledger.'
+      : 'Automated income distribution ledger is not configured or no verified daily earnings have been posted yet.',
   };
 
-  // 6. Retrieve recent user transactions (strictly isolated to this user)
+  const dailyEarningsSummary = {
+    totalPostedCount: postedHistoryCount,
+    totalEntriesCount: dailyEarningsHistory.length,
+    totalSuccessfullyEarned: dailyHistoryTotal,
+    todayDailyEarnings: fromPaise(todayPostedDailyPaise),
+    nearestRemainingDays: nearestRemainingDays ?? 0,
+    timezone,
+  };
+
+  // 8. Retrieve recent user transactions (strictly isolated to this user)
   let recentTxQuery = Transaction.find({ user: userId });
   if (typeof recentTxQuery?.sort === 'function') {
     recentTxQuery = recentTxQuery.sort({ createdAt: -1 });
@@ -228,7 +369,7 @@ export const getUserDashboard = async (userId) => {
   const rawRecentTxs = await recentTxQuery;
   const recentTransactions = Array.isArray(rawRecentTxs) ? rawRecentTxs : [];
 
-  // 7. Retrieve Referral Summary snapshot safely without blocking or unmocked buffering
+  // 9. Retrieve Referral Summary snapshot safely without blocking or unmocked buffering
   let referralSummary = {
     referralCode: user.referralCode,
     totalReferrals: 0,
@@ -270,6 +411,7 @@ export const getUserDashboard = async (userId) => {
     },
     purchasedPlans,
     earnings,
+    dailyEarningsSummary,
     dailyEarningsHistory,
     referralSummary,
     recentTransactions: recentTransactions.map((tx) => ({

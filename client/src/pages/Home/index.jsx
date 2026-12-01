@@ -166,8 +166,8 @@ export function HomePage() {
       a: 'All standard mining contracts are active for 30 consecutive days. During this period, your node delivers uninterrupted computing power with daily automated settlement.',
     },
     {
-      q: 'How is the illustrative daily yield calculated?',
-      a: 'Plans reflect a simple, non-compounding illustrative return model of ~3.33% daily over 30 days (100% total over 30 days). For example, a ₹300 Starter plan yields an illustrative ₹10 per day. Note: Actual mining outputs fluctuate with global network difficulty.',
+      q: 'How is the indicative daily earning calculated?',
+      a: 'Each plan uses its approved daily earning rate applied to the plan principal (for example, Starter at 1.00%/day = ₹3.00/day, scaling across higher tiers over a 30-day term). Actual earnings are posted only upon verified backend daily settlement and depend on node operational uptime.',
     },
     {
       q: 'How can I withdraw my earnings?',

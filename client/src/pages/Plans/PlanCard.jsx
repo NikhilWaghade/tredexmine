@@ -7,10 +7,20 @@ export function PlanCard({
   onPurchase,
   onViewDetails,
 }) {
-  const metrics = calculatePlanMetrics(plan.price, plan.durationDays || 30);
+  const metrics = calculatePlanMetrics(
+    plan.price,
+    plan.durationDays || 30,
+    plan.dailyRoiRate ?? 0
+  );
   const priceFormatted = Number(plan.price).toLocaleString('en-IN');
-  const dailyAmountFormatted = Number(metrics.dailyAmount).toLocaleString('en-IN');
-  const totalReturnFormatted = Number(metrics.illustrativeTotal).toLocaleString('en-IN');
+  const dailyAmountFormatted = Number(
+    plan.dailyAmount ?? metrics.dailyAmount
+  ).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const totalReturnFormatted = Number(
+    plan.illustrativeTotal ?? metrics.illustrativeTotal
+  ).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const dailyPercentValue = plan.dailyPercentage ?? metrics.dailyPercentage;
+  const hasApprovedRate = Number(metrics.dailyRoiRate) > 0;
 
   return (
     <Card
@@ -59,21 +69,31 @@ export function PlanCard({
             </span>
           </div>
 
-          <div className="text-right">
-            <span className="text-xs font-bold text-emerald-400 block">
-              +{metrics.dailyPercentage}% / day
-            </span>
-            <span className="text-[11px] font-semibold text-purple-300">
-              ₹{dailyAmountFormatted} / day
-            </span>
-          </div>
+          {hasApprovedRate ? (
+            <div className="text-right">
+              <span className="text-xs font-bold text-emerald-400 block">
+                +{Number(dailyPercentValue).toFixed(2)}% / day
+              </span>
+              <span className="text-[11px] font-semibold text-purple-300">
+                ₹{dailyAmountFormatted} / day
+              </span>
+            </div>
+          ) : (
+            <div className="text-right">
+              <span className="text-[11px] font-semibold text-gray-400 block">
+                Duration: {metrics.durationDays} Days
+              </span>
+            </div>
+          )}
         </div>
 
-        {/* Illustrative Return Summary Box */}
-        <div className="mt-4 p-3 rounded-xl bg-purple-950/30 border border-purple-800/30 flex items-center justify-between text-xs">
-          <span className="text-gray-400">Illustrative 30-Day Return:</span>
-          <span className="font-bold text-emerald-400">₹{totalReturnFormatted}</span>
-        </div>
+        {/* Indicative Return Summary Box */}
+        {hasApprovedRate && (
+          <div className="mt-4 p-3 rounded-xl bg-purple-950/30 border border-purple-800/30 flex items-center justify-between text-xs">
+            <span className="text-gray-400">Indicative {metrics.durationDays}-Day Total:</span>
+            <span className="font-bold text-emerald-400">₹{totalReturnFormatted}</span>
+          </div>
+        )}
 
         {/* Feature List */}
         <div className="mt-6 space-y-2.5 pb-4">

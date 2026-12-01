@@ -9,6 +9,10 @@ import {
   startWebhookReconciliationScheduler,
   stopWebhookReconciliationScheduler,
 } from './services/webhookReconciliationService.js';
+import {
+  startDailyEarningsScheduler,
+  stopDailyEarningsScheduler,
+} from './services/dailyEarningService.js';
 
 const PORT = process.env.PORT || 5000;
 
@@ -34,8 +38,9 @@ const startServer = async () => {
     process.exit(1);
   }
 
-  // 3. Start bounded background webhook reconciliation scheduler
+  // 3. Start bounded background schedulers
   startWebhookReconciliationScheduler();
+  startDailyEarningsScheduler();
 
   const server = app.listen(PORT, () => {
     console.log(`[Server] Minetrades backend running on port ${PORT} in ${process.env.NODE_ENV || 'development'} mode`);
@@ -46,6 +51,7 @@ const startServer = async () => {
   process.on('unhandledRejection', (err) => {
     console.error('[Process] Unhandled Rejection:', err.message);
     stopWebhookReconciliationScheduler();
+    stopDailyEarningsScheduler();
     server.close(() => process.exit(1));
   });
 
@@ -53,6 +59,7 @@ const startServer = async () => {
   const gracefulShutdown = (signal) => {
     console.log(`[Process] ${signal} signal received: closing HTTP server and stopping background scheduler...`);
     stopWebhookReconciliationScheduler();
+    stopDailyEarningsScheduler();
     server.close(() => {
       console.log('[Process] HTTP server closed gracefully');
       process.exit(0);

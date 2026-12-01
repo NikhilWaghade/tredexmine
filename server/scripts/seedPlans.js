@@ -125,8 +125,10 @@ async function seed() {
     );
 
     if (existing) {
-      console.log(`[Seed] Plan "${planDef.name}" already exists (ID: ${existing._id}). Ensuring price=₹${planDef.price} and active.`);
+      console.log(`[Seed] Plan "${planDef.name}" already exists (ID: ${existing._id}). Ensuring approved terms price=₹${planDef.price}, duration=${planDef.durationDays}d, dailyRoiRate=${planDef.dailyRoiRate}, active.`);
       existing.price = planDef.price;
+      existing.durationDays = planDef.durationDays;
+      existing.dailyRoiRate = planDef.dailyRoiRate;
       existing.isActive = true;
       existing.sortOrder = planDef.sortOrder;
       existing.tag = planDef.tag;

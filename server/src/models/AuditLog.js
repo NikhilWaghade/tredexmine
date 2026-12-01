@@ -18,7 +18,7 @@ const auditLogSchema = new mongoose.Schema(
     entityType: {
       type: String,
       required: [true, 'Entity type is required for audit record'],
-      enum: ['Withdrawal', 'Wallet', 'Transaction', 'System', 'WebhookEvent', 'Deposit'],
+      enum: ['Withdrawal', 'Wallet', 'Transaction', 'System', 'WebhookEvent', 'Deposit', 'DailyEarning', 'UserPlan'],
       index: true,
     },
     entityId: {
@@ -50,6 +50,9 @@ const auditLogSchema = new mongoose.Schema(
         'WITHDRAWAL_REJECT_REFUND',
         'WITHDRAWAL_HOLD',
         'WITHDRAWAL_STATUS_UPDATE',
+        'DAILY_EARNING_POST',
+        'DAILY_EARNING_FAIL',
+        'DAILY_EARNING_REVERSE',
       ],
       index: true,
     },
@@ -82,6 +85,9 @@ const auditLogSchema = new mongoose.Schema(
         'REJECT_WITHDRAWAL',
         'HOLD_WITHDRAWAL',
         'UPDATE_WITHDRAWAL_STATUS',
+        'POST_DAILY_EARNING',
+        'FAIL_DAILY_EARNING',
+        'REVERSE_DAILY_EARNING',
       ],
     },
     reason: {

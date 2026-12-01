@@ -10,16 +10,22 @@ import {
   updatePlan as updatePlanService,
   togglePlanStatus as togglePlanStatusService,
 } from '../services/planService.js';
-import { calculatePlanMetrics } from '../utils/planCalculations.js';
+import { calculatePlanMetrics, fromPaise } from '../utils/planCalculations.js';
+import {
+  getPostedDailyEarningsByUser,
+  resolveSubscriptionEarningTerms,
+} from '../services/dailyEarningService.js';
 
 const enrichPlan = (p) => {
   if (!p) return null;
   const doc = p.toObject ? p.toObject() : { ...p };
-  const metrics = calculatePlanMetrics(doc.price, doc.durationDays);
+  const metrics = calculatePlanMetrics(doc.price, doc.durationDays, doc.dailyRoiRate);
   return {
     ...doc,
+    dailyRoiRate: metrics.dailyRoiRate,
     dailyPercentage: metrics.dailyPercentage,
     dailyAmount: metrics.dailyAmount,
+    dailyAmountPaise: metrics.dailyAmountPaise,
     illustrativeTotal: metrics.illustrativeTotal,
     principal: metrics.principal,
     totalWithPrincipal: metrics.totalWithPrincipal,
@@ -130,7 +136,37 @@ export const getMyActivePlans = async (req, res, next) => {
   try {
     const userId = req.user._id;
 
-    const userPlans = await getUserActivePlans(userId);
+    const rawUserPlans = await getUserActivePlans(userId);
+    const activeList = Array.isArray(rawUserPlans) ? rawUserPlans : [];
+
+    // Attach cumulative posted earnings per subscription using shared ledger helper
+    let postedPaiseByPlan = new Map();
+    if (activeList.length > 0) {
+      try {
+        const postedSummary = await getPostedDailyEarningsByUser(userId);
+        postedPaiseByPlan = postedSummary.postedPaiseByPlan;
+      } catch (err) {
+        console.warn('[PlanController] Could not load daily earnings summary:', err.message);
+      }
+    }
+
+    const nowMs = Date.now();
+    const userPlans = activeList.map((up) => {
+      const doc = up.toObject ? up.toObject() : { ...up };
+      const terms = resolveSubscriptionEarningTerms(doc);
+      const dailyEarning = doc.dailyEarningAmount != null ? Number(doc.dailyEarningAmount) : terms.dailyAmount;
+      const cumulativeEarning = fromPaise(postedPaiseByPlan.get(String(doc._id)) || 0);
+      const endMs = doc.endDate ? new Date(doc.endDate).getTime() : nowMs;
+      const remainingDays = Math.max(0, Math.ceil((endMs - nowMs) / 86400000));
+      return {
+        ...doc,
+        dailyEarningAmount: dailyEarning,
+        dailyEarning,
+        cumulativeEarning,
+        totalVerifiedEarning: cumulativeEarning,
+        remainingDays,
+      };
+    });
 
     return res.status(200).json({
       success: true,

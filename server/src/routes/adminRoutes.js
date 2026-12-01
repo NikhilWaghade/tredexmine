@@ -7,6 +7,7 @@ import {
   getAllDepositsAdminController,
   getAllReferralsAdminController,
   getAllPaymentsAdminController,
+  processDailyEarningsAdminController,
 } from '../controllers/adminController.js';
 import { protect, authorize } from '../middleware/index.js';
 
@@ -23,6 +24,7 @@ router.get('/wallets', getAllWalletsAdminController);
 router.get('/deposits', getAllDepositsAdminController);
 router.get('/referrals', getAllReferralsAdminController);
 router.get('/payments', getAllPaymentsAdminController);
+router.post('/earnings/process', processDailyEarningsAdminController);
 
 export default router;
 
