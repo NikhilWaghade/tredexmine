@@ -63,6 +63,32 @@ export const getDeposits = async (params = {}) => {
 };
 
 /**
+ * Fetch bank transfer configuration and business account details
+ * @returns {Promise<Object>}
+ */
+export const getBankTransferConfig = async () => {
+  const response = await api.get('/wallet/bank-transfer/config');
+  return response.data;
+};
+
+/**
+ * Submit manual bank transfer deposit request with UTR
+ * @param {Object} data
+ * @param {number} data.amount
+ * @param {string} data.utr
+ * @param {string} data.paymentDate
+ * @param {string} data.payerName
+ * @param {string} [data.receiptNotes]
+ * @param {string} [data.receiptUrl]
+ * @param {string} [data.idempotencyKey]
+ * @returns {Promise<Object>}
+ */
+export const submitBankDeposit = async (data) => {
+  const response = await api.post('/wallet/deposit/bank-transfer', data);
+  return response.data;
+};
+
+/**
  * Submit withdrawal request
  * @param {Object} data
  * @param {number} data.amount
@@ -145,6 +171,89 @@ export const rejectWithdrawalAdmin = async (withdrawalId, reason) => {
 };
 
 /**
+ * Admin: Process withdrawal payout by recording bank UTR (moves to PROCESSING)
+ * @param {string} withdrawalId
+ * @param {Object} data
+ * @param {string} data.utr - Bank reference / transaction number
+ * @param {string} [data.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const processWithdrawalAdmin = async (withdrawalId, data) => {
+  const response = await api.patch(`/wallet/admin/withdrawals/${withdrawalId}/process`, data);
+  return response.data;
+};
+
+/**
+ * Admin: Complete withdrawal payout after independent verification (moves to COMPLETED)
+ * @param {string} withdrawalId
+ * @param {Object} data
+ * @param {string} [data.utr] - Bank reference / UTR if not already recorded
+ * @param {string} data.verificationSource - Independent verification source
+ * @param {string} [data.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const completeWithdrawalAdmin = async (withdrawalId, data) => {
+  const response = await api.patch(`/wallet/admin/withdrawals/${withdrawalId}/complete`, data);
+  return response.data;
+};
+
+/**
+ * Admin: Put withdrawal on hold
+ * @param {string} withdrawalId
+ * @param {Object} [data]
+ * @param {string} [data.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const holdWithdrawalAdmin = async (withdrawalId, data = {}) => {
+  const response = await api.patch(`/wallet/admin/withdrawals/${withdrawalId}/hold`, data);
+  return response.data;
+};
+
+/**
+ * Admin: Approve a manual bank deposit and credit wallet atomically
+ * @param {string} depositId
+ * @param {Object} [data]
+ * @param {string} [data.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const approveDepositAdmin = async (depositId, data = {}) => {
+  const response = await api.patch(`/wallet/admin/deposits/${depositId}/approve`, data);
+  return response.data;
+};
+
+/**
+ * Admin: Reject a manual bank deposit
+ * @param {string} depositId
+ * @param {Object} data
+ * @param {string} data.rejectionReason
+ * @param {string} [data.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const rejectDepositAdmin = async (depositId, data = {}) => {
+  const payload = typeof data === 'string'
+    ? { reason: data, rejectionReason: data }
+    : {
+        reason: data?.reason || data?.rejectionReason || 'Rejected by administrator',
+        rejectionReason: data?.rejectionReason || data?.reason || 'Rejected by administrator',
+        ...(data?.adminNotes ? { adminNotes: data.adminNotes } : {}),
+      };
+  const response = await api.patch(`/wallet/admin/deposits/${depositId}/reject`, payload);
+  return response.data;
+};
+
+/**
+ * Admin: Put a bank deposit on hold
+ * @param {string} depositId
+ * @param {Object} [data]
+ * @param {string} [data.adminNotes]
+ * @returns {Promise<Object>}
+ */
+export const holdDepositAdmin = async (depositId, data = {}) => {
+  const response = await api.patch(`/wallet/admin/deposits/${depositId}/hold`, data);
+  return response.data;
+};
+
+/**
  * Admin: Advance withdrawal status (e.g. PROCESSING, COMPLETED, FAILED)
  * @param {string} withdrawalId
  * @param {Object} data
@@ -206,6 +315,8 @@ export const revealWithdrawalPayoutAdmin = async (withdrawalId) => {
 export default {
   getWallet,
   getTransactions,
+  getBankTransferConfig,
+  submitBankDeposit,
   createDepositIntent,
   verifyDeposit,
   getDeposits,
@@ -218,6 +329,12 @@ export default {
   resolveQuarantinedWithdrawalAdmin,
   approveWithdrawalAdmin,
   rejectWithdrawalAdmin,
+  processWithdrawalAdmin,
+  completeWithdrawalAdmin,
+  holdWithdrawalAdmin,
+  approveDepositAdmin,
+  rejectDepositAdmin,
+  holdDepositAdmin,
   updateWithdrawalStatusAdmin,
   revealWithdrawalPayoutAdmin,
   reconcileDepositAdmin,

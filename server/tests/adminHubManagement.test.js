@@ -413,12 +413,12 @@ describe('Admin Hub & Governance Dashboard Integration Tests (Mocked DB Environm
             : p.user;
           const planVal = shouldPopulatePlan
             ? {
-                _id: p.plan || planId300,
-                name: p.planName || 'Starter Plan',
-                price: p.price || 300,
-                durationDays: p.durationDays || 30,
-                hashRate: p.hashRate || '15 MH/s',
-              }
+              _id: p.plan || planId300,
+              name: p.planName || 'Starter Plan',
+              price: p.price || 300,
+              durationDays: p.durationDays || 30,
+              hashRate: p.hashRate || '15 MH/s',
+            }
             : p.plan;
           const doc = {
             ...p,
@@ -492,7 +492,11 @@ describe('Admin Hub & Governance Dashboard Integration Tests (Mocked DB Environm
       let items = [...deposits.values()];
       if (matchStage) {
         if (matchStage.status) {
-          items = items.filter((d) => d.status === matchStage.status);
+          if (typeof matchStage.status === 'string') {
+            items = items.filter((d) => d.status === matchStage.status);
+          } else if (matchStage.status?.$in) {
+            items = items.filter((d) => matchStage.status.$in.includes(d.status));
+          }
         }
         if (matchStage.user?.$in) {
           const allowed = matchStage.user.$in.map(String);

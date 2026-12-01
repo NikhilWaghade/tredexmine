@@ -16,7 +16,14 @@ export function AuthProvider({ children }) {
     }
   });
 
-  const [wallet, setWallet] = useState(null);
+  const [wallet, setWallet] = useState(() => {
+    try {
+      const savedWallet = localStorage.getItem('wallet');
+      return savedWallet ? JSON.parse(savedWallet) : null;
+    } catch {
+      return null;
+    }
+  });
   const [isLoading, setIsLoading] = useState(true);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authError, setAuthError] = useState(null);
@@ -32,12 +39,14 @@ export function AuthProvider({ children }) {
     const currentToken = localStorage.getItem('token') || localStorage.getItem('accessToken');
     if (!currentToken) {
       setWallet(null);
+      localStorage.removeItem('wallet');
       return null;
     }
     try {
       const data = await walletService.getWallet();
       if (data.success && data.wallet) {
         setWallet(data.wallet);
+        localStorage.setItem('wallet', JSON.stringify(data.wallet));
         window.dispatchEvent(new CustomEvent('wallet:updated', { detail: data.wallet }));
         return data.wallet;
       }
@@ -45,6 +54,24 @@ export function AuthProvider({ children }) {
       console.warn('[AuthContext] Failed to fetch wallet balance:', err.message);
     }
     return null;
+  }, []);
+
+  // Sync wallet on external wallet:updated event
+  useEffect(() => {
+    const handleWalletUpdated = (e) => {
+      if (e.detail) {
+        setWallet(e.detail);
+        try {
+          localStorage.setItem('wallet', JSON.stringify(e.detail));
+        } catch {
+          // ignore
+        }
+      }
+    };
+    window.addEventListener('wallet:updated', handleWalletUpdated);
+    return () => {
+      window.removeEventListener('wallet:updated', handleWalletUpdated);
+    };
   }, []);
 
   // Initialize auth session on mount
@@ -77,19 +104,22 @@ export function AuthProvider({ children }) {
             localStorage.removeItem('token');
             localStorage.removeItem('accessToken');
             localStorage.removeItem('user');
+            localStorage.removeItem('wallet');
             setToken(null);
             setUser(null);
             setWallet(null);
             return;
           }
 
-          if (walletData.status === 'fulfilled' && walletData.value.success) {
+          if (walletData.status === 'fulfilled' && walletData.value.success && walletData.value.wallet) {
             setWallet(walletData.value.wallet);
+            localStorage.setItem('wallet', JSON.stringify(walletData.value.wallet));
           }
         }
       } catch (err) {
         console.error('[AuthContext] Auth initialization error:', err);
         if (isMounted) {
+          localStorage.removeItem('wallet');
           setToken(null);
           setUser(null);
           setWallet(null);
@@ -163,6 +193,7 @@ export function AuthProvider({ children }) {
         setUser(registeredUser);
         if (userWallet) {
           setWallet(userWallet);
+          localStorage.setItem('wallet', JSON.stringify(userWallet));
         } else {
           await refreshWallet();
         }
@@ -185,9 +216,11 @@ export function AuthProvider({ children }) {
       localStorage.removeItem('accessToken');
       localStorage.removeItem('refreshToken');
       localStorage.removeItem('user');
+      localStorage.removeItem('wallet');
       setToken(null);
       setUser(null);
       setWallet(null);
+      window.dispatchEvent(new CustomEvent('wallet:updated', { detail: null }));
     }
   };
 

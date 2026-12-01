@@ -495,6 +495,194 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
   }
 
   // 3. Business Processing with State Finalization
+  const rejectWebhookRecord = async ({
+    record,
+    errorCategory,
+    reason,
+    markFailed = true,
+  }) => {
+    if (markFailed && record && !['completed', 'captured'].includes(record.status)) {
+      record.status = 'failed';
+      if ('failureReason' in record) {
+        record.failureReason = reason;
+      } else {
+        record.metadata = {
+          ...record.metadata,
+          failureReason: reason,
+          failedAt: new Date(),
+        };
+      }
+      if (typeof record.save === 'function') {
+        await record.save();
+      }
+    }
+
+    if (eventId) {
+      await WebhookEvent.updateOne(
+        { provider, eventId },
+        {
+          $set: {
+            status: 'failed',
+            failedAt: new Date(),
+            lastErrorCategory: errorCategory,
+            lastErrorMessage: reason,
+          },
+        }
+      );
+    }
+
+    return {
+      status: 'rejected',
+      reason,
+      orderId,
+    };
+  };
+
+  const validateWebhookEntityForRecord = async ({ record, kind }) => {
+    if (eventType === 'payment.captured') {
+      if (!paymentId) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'PAYMENT_ID_MISSING',
+          reason: 'Payment ID mismatch or missing in captured webhook event',
+        });
+      }
+      if (paymentEntity?.status && String(paymentEntity.status).toLowerCase() !== 'captured') {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'INVALID_PAYMENT_STATUS',
+          reason: `Payment status mismatch: expected captured, received ${paymentEntity.status}`,
+        });
+      }
+      if (paymentEntity?.captured === false) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'INVALID_PAYMENT_STATUS',
+          reason: 'Payment status is not captured in webhook payload',
+        });
+      }
+    } else if (eventType === 'order.paid') {
+      if (orderEntity?.status && String(orderEntity.status).toLowerCase() !== 'paid') {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'INVALID_ORDER_STATUS',
+          reason: `Order status mismatch: expected paid, received ${orderEntity.status}`,
+        });
+      }
+      if (
+        paymentEntity?.status &&
+        !['captured', 'authorized'].includes(String(paymentEntity.status).toLowerCase())
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'INVALID_PAYMENT_STATUS',
+          reason: `Payment status invalid for order.paid event: ${paymentEntity.status}`,
+        });
+      }
+    }
+
+    if (paymentEntity?.order_id && orderEntity?.id && paymentEntity.order_id !== orderEntity.id) {
+      return rejectWebhookRecord({
+        record,
+        errorCategory: 'ORDER_MISMATCH',
+        reason: 'Order ID mismatch between payment and order entities',
+      });
+    }
+
+    if (String(record.orderId || '') !== String(orderId || '')) {
+      return rejectWebhookRecord({
+        record,
+        errorCategory: 'ORDER_MISMATCH',
+        reason: 'Order ID mismatch in webhook event',
+      });
+    }
+
+    if (kind === 'payment') {
+      if (record.gateway && String(record.gateway).toLowerCase() !== String(provider).toLowerCase()) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'PROVIDER_MISMATCH',
+          reason: `Provider mismatch in webhook event: expected ${record.gateway}, received ${provider}`,
+        });
+      }
+    } else if (kind === 'deposit') {
+      if (
+        record.provider === 'bank_transfer' ||
+        ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(record.status)
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'INVALID_PROVIDER_FOR_WEBHOOK',
+          reason: 'Manual bank transfer deposits cannot be credited via payment gateway webhook',
+          markFailed: false,
+        });
+      }
+      if ((record.isTest === true || record.provider === 'mock') && process.env.NODE_ENV === 'production') {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'PRODUCTION_TEST_BLOCKED',
+          reason: 'Test or mock deposits cannot be credited in production',
+          markFailed: false,
+        });
+      }
+      if (
+        record.provider &&
+        String(record.provider).toLowerCase() !== String(provider).toLowerCase() &&
+        !(process.env.NODE_ENV !== 'production' && record.provider === 'mock')
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'PROVIDER_MISMATCH',
+          reason: `Provider mismatch in webhook event: expected ${record.provider}, received ${provider}`,
+        });
+      }
+    }
+
+    if (record.paymentId && paymentId && String(record.paymentId) !== String(paymentId)) {
+      return rejectWebhookRecord({
+        record,
+        errorCategory: 'PAYMENT_ID_MISMATCH',
+        reason: 'Payment ID mismatch with existing order record',
+      });
+    }
+
+    const expectedCurrency = String(record.currency || 'INR').toUpperCase();
+    const eventCurrency = String(paymentEntity?.currency || orderEntity?.currency || '').toUpperCase();
+    if (!eventCurrency || expectedCurrency !== eventCurrency) {
+      return rejectWebhookRecord({
+        record,
+        errorCategory: 'CURRENCY_MISMATCH',
+        reason: `Currency mismatch in webhook event: expected ${expectedCurrency}, received ${eventCurrency || 'MISSING'}`,
+      });
+    }
+
+    const eventAmountPaise = paymentEntity?.amount ?? orderEntity?.amount;
+    const expectedAmountPaise = record.amountInPaise ?? Math.round(Number(record.amount) * 100);
+    if (
+      eventAmountPaise === undefined ||
+      eventAmountPaise === null ||
+      !Number.isFinite(Number(eventAmountPaise)) ||
+      Number(eventAmountPaise) !== expectedAmountPaise
+    ) {
+      return rejectWebhookRecord({
+        record,
+        errorCategory: 'AMOUNT_MISMATCH',
+        reason: `Amount mismatch in webhook event: expected ${expectedAmountPaise} paise, received ${eventAmountPaise} paise`,
+      });
+    }
+
+    const notesUserId = paymentEntity?.notes?.userId || orderEntity?.notes?.userId;
+    if (notesUserId && String(notesUserId) !== String(record.user)) {
+      return rejectWebhookRecord({
+        record,
+        errorCategory: 'USER_MISMATCH',
+        reason: 'User mismatch in webhook event notes',
+      });
+    }
+
+    return null;
+  };
+
   try {
     let result = null;
 
@@ -526,6 +714,14 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
         if (payment.userPlan) {
           result = { status: 'already_processed', orderId, eventType, type: 'plan_purchase' };
         } else {
+          const validationRejection = await validateWebhookEntityForRecord({
+            record: payment,
+            kind: 'payment',
+          });
+          if (validationRejection) {
+            return validationRejection;
+          }
+
           await activatePlanForPayment(payment, paymentId, '');
           result = { status: 'processed', orderId, eventType, type: 'plan_purchase' };
         }
@@ -601,90 +797,12 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
           return result;
         }
 
-        // Validate currency
-        const eventCurrency = String(paymentEntity?.currency || orderEntity?.currency || 'INR').toUpperCase();
-        if (deposit.currency.toUpperCase() !== eventCurrency) {
-          deposit.status = 'failed';
-          deposit.failureReason = `Currency mismatch in webhook: expected ${deposit.currency}, received ${eventCurrency}`;
-          await deposit.save();
-
-          if (eventId) {
-            await WebhookEvent.updateOne(
-              { provider, eventId },
-              {
-                $set: {
-                  status: 'failed',
-                  failedAt: new Date(),
-                  lastErrorCategory: 'CURRENCY_MISMATCH',
-                  lastErrorMessage: deposit.failureReason,
-                },
-              }
-            );
-          }
-          return {
-            status: 'rejected',
-            reason: 'Currency mismatch in webhook event',
-            orderId,
-          };
-        }
-
-        // Validate amount (Razorpay sends amount in paise)
-        const eventAmountPaise = paymentEntity?.amount ?? orderEntity?.amount;
-        const expectedAmountPaise = Math.round(deposit.amount * 100);
-        if (
-          eventAmountPaise !== undefined &&
-          eventAmountPaise !== null &&
-          Number(eventAmountPaise) !== expectedAmountPaise
-        ) {
-          deposit.status = 'failed';
-          deposit.failureReason = `Amount mismatch in webhook: expected ${expectedAmountPaise} paise (${deposit.amount} INR), received ${eventAmountPaise} paise`;
-          await deposit.save();
-
-          if (eventId) {
-            await WebhookEvent.updateOne(
-              { provider, eventId },
-              {
-                $set: {
-                  status: 'failed',
-                  failedAt: new Date(),
-                  lastErrorCategory: 'AMOUNT_MISMATCH',
-                  lastErrorMessage: deposit.failureReason,
-                },
-              }
-            );
-          }
-          return {
-            status: 'rejected',
-            reason: 'Amount mismatch in webhook event',
-            orderId,
-          };
-        }
-
-        // Validate user association if notes.userId is present
-        const notesUserId = paymentEntity?.notes?.userId || orderEntity?.notes?.userId;
-        if (notesUserId && notesUserId.toString() !== deposit.user.toString()) {
-          deposit.status = 'failed';
-          deposit.failureReason = 'User association mismatch in webhook notes';
-          await deposit.save();
-
-          if (eventId) {
-            await WebhookEvent.updateOne(
-              { provider, eventId },
-              {
-                $set: {
-                  status: 'failed',
-                  failedAt: new Date(),
-                  lastErrorCategory: 'USER_MISMATCH',
-                  lastErrorMessage: deposit.failureReason,
-                },
-              }
-            );
-          }
-          return {
-            status: 'rejected',
-            reason: 'User mismatch in webhook event',
-            orderId,
-          };
+        const validationRejection = await validateWebhookEntityForRecord({
+          record: deposit,
+          kind: 'deposit',
+        });
+        if (validationRejection) {
+          return validationRejection;
         }
 
         // Execute atomic single-winner deposit credit

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import { NAV_LINKS, ROUTES } from '../../constants';
 import { Container, Button } from '../common';
@@ -9,7 +9,13 @@ import { cn } from '../../utils';
 export function Navbar() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const scrollPosition = useScrollPosition();
-  const { user, wallet, isAuthenticated, openAuthModal, logout } = useAuth();
+  const { user, wallet, isAuthenticated, openAuthModal, logout, refreshWallet } = useAuth();
+
+  useEffect(() => {
+    if (isAuthenticated && typeof refreshWallet === 'function') {
+      refreshWallet();
+    }
+  }, [isAuthenticated, refreshWallet]);
 
   const isScrolled = scrollPosition > 20;
 

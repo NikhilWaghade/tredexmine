@@ -105,6 +105,24 @@ export function AdminWithdrawalsPage() {
   const [targetStatusChoice, setTargetStatusChoice] = useState('');
   const [transitionNotes, setTransitionNotes] = useState('');
 
+  // Search query state
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Process Payout (Enter Bank UTR) modal state
+  const [processingItem, setProcessingItem] = useState(null);
+  const [processingUtr, setProcessingUtr] = useState('');
+  const [processingNotes, setProcessingNotes] = useState('');
+
+  // Verify & Complete Payout modal state
+  const [completingItem, setCompletingItem] = useState(null);
+  const [completingUtr, setCompletingUtr] = useState('');
+  const [completingVerificationSource, setCompletingVerificationSource] = useState('');
+  const [completingNotes, setCompletingNotes] = useState('');
+
+  // Put on Hold modal state
+  const [holdingItem, setHoldingItem] = useState(null);
+  const [holdingNotes, setHoldingNotes] = useState('');
+
   const fetchWithdrawals = useCallback(async () => {
     setLoading(true);
     try {
@@ -122,6 +140,7 @@ export function AdminWithdrawalsPage() {
       } else {
         const res = await walletService.getAllWithdrawalsAdmin({
           status: statusFilter === 'ALL' ? undefined : statusFilter,
+          search: searchQuery.trim() || undefined,
           page,
           limit: 30,
         });
@@ -140,7 +159,7 @@ export function AdminWithdrawalsPage() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, page]);
+  }, [statusFilter, page, searchQuery]);
 
   useEffect(() => {
     let isMounted = true;
@@ -203,6 +222,108 @@ export function AdminWithdrawalsPage() {
       setFeedback({
         type: 'error',
         message: err.response?.data?.message || err.message || 'Failed to reject withdrawal',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  // Handle Process Payout Submit (Records Bank UTR, status -> PROCESSING)
+  const handleProcessPayoutSubmit = async (e) => {
+    e.preventDefault();
+    if (!processingItem || !processingUtr.trim()) return;
+
+    const trimmedUtr = processingUtr.trim().toUpperCase();
+    if (trimmedUtr.length < 6 || trimmedUtr.length > 30) {
+      alert('Bank UTR must be between 6 and 30 characters');
+      return;
+    }
+
+    setActionLoading(true);
+    setFeedback(null);
+    try {
+      const res = await walletService.processWithdrawalAdmin(processingItem._id, {
+        utr: trimmedUtr,
+        adminNotes: processingNotes.trim() || undefined,
+      });
+      if (res.success) {
+        setFeedback({
+          type: 'success',
+          message: `Withdrawal ${processingItem.withdrawalReference} updated to PROCESSING with Bank UTR: ${trimmedUtr}. Funds are in transit. (Note: UTR entry alone does NOT complete payout).`,
+        });
+        setProcessingItem(null);
+        setProcessingUtr('');
+        setProcessingNotes('');
+        await fetchWithdrawals();
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err.response?.data?.message || err.message || 'Failed to process payout',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  // Handle Complete Payout Submit (Requires Verification Source, status -> COMPLETED)
+  const handleCompletePayoutSubmit = async (e) => {
+    e.preventDefault();
+    if (!completingItem || !completingVerificationSource.trim()) return;
+
+    setActionLoading(true);
+    setFeedback(null);
+    try {
+      const res = await walletService.completeWithdrawalAdmin(completingItem._id, {
+        utr: completingUtr?.trim() || undefined,
+        verificationSource: completingVerificationSource.trim(),
+        adminNotes: completingNotes.trim() || undefined,
+      });
+      if (res.success) {
+        setFeedback({
+          type: 'success',
+          message: `Withdrawal ${completingItem.withdrawalReference} verified against bank statement and marked COMPLETED! Wallet totalWithdrawn updated.`,
+        });
+        setCompletingItem(null);
+        setCompletingUtr('');
+        setCompletingVerificationSource('');
+        setCompletingNotes('');
+        await fetchWithdrawals();
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err.response?.data?.message || err.message || 'Failed to complete payout',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  // Handle Put on Hold Submit
+  const handleHoldSubmit = async (e) => {
+    e.preventDefault();
+    if (!holdingItem) return;
+
+    setActionLoading(true);
+    setFeedback(null);
+    try {
+      const res = await walletService.holdWithdrawalAdmin(holdingItem._id, {
+        adminNotes: holdingNotes.trim() || 'Placed on hold by administrator',
+      });
+      if (res.success) {
+        setFeedback({
+          type: 'success',
+          message: `Withdrawal ${holdingItem.withdrawalReference} put ON_HOLD.`,
+        });
+        setHoldingItem(null);
+        setHoldingNotes('');
+        await fetchWithdrawals();
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err.response?.data?.message || err.message || 'Failed to hold withdrawal',
       });
     } finally {
       setActionLoading(false);
@@ -302,7 +423,7 @@ export function AdminWithdrawalsPage() {
     e.preventDefault();
     if (!transitioningItem || !targetStatusChoice) return;
 
-    if (targetStatusChoice === 'REJECTED') {
+    if (targetStatusChoice === 'REJECTED' && transitioningItem.status !== 'REJECTED') {
       setRejectingItem(transitioningItem);
       setRejectionReason(transitionNotes || 'Rejected by Administrator');
       setTransitioningItem(null);
@@ -319,7 +440,7 @@ export function AdminWithdrawalsPage() {
       if (res.success) {
         setFeedback({
           type: 'success',
-          message: `Withdrawal ${transitioningItem.withdrawalReference} updated to ${targetStatusChoice}.`,
+          message: res.message || `Withdrawal ${transitioningItem.withdrawalReference} updated to ${targetStatusChoice}.`,
         });
         setTransitioningItem(null);
         setTargetStatusChoice('');
@@ -481,42 +602,57 @@ export function AdminWithdrawalsPage() {
           </div>
         )}
 
-        {/* Status Filters & Quarantined Tab */}
-        <div className="flex items-center gap-2 border-b border-white/10 pb-4 mb-6 overflow-x-auto">
-          {['ALL', 'QUARANTINED', 'PENDING', 'APPROVED', 'PROCESSING', 'COMPLETED', 'REJECTED', 'CANCELLED', 'FAILED'].map((st) => {
-            const isQuarantinedTab = st === 'QUARANTINED';
-            const isActive = statusFilter === st;
+        {/* Search & Status Filters */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 border-b border-white/10 pb-4 mb-6">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
+            {['ALL', 'QUARANTINED', 'PENDING', 'APPROVED', 'PROCESSING', 'COMPLETED', 'ON_HOLD', 'REJECTED', 'CANCELLED', 'FAILED'].map((st) => {
+              const isQuarantinedTab = st === 'QUARANTINED';
+              const isActive = statusFilter === st;
 
-            let buttonClass = 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10';
+              let buttonClass = 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10';
 
-            if (isActive) {
-              if (isQuarantinedTab) {
-                buttonClass = 'bg-amber-600 text-white shadow-sm shadow-amber-600/40 border-amber-500 font-bold';
-              } else {
-                buttonClass = 'bg-[#7A56D6] text-white shadow-sm shadow-[#7A56D6]/40 font-bold';
+              if (isActive) {
+                if (isQuarantinedTab) {
+                  buttonClass = 'bg-amber-600 text-white shadow-sm shadow-amber-600/40 border-amber-500 font-bold';
+                } else {
+                  buttonClass = 'bg-[#7A56D6] text-white shadow-sm shadow-[#7A56D6]/40 font-bold';
+                }
+              } else if (isQuarantinedTab) {
+                buttonClass = 'bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 border border-amber-500/30 font-semibold';
               }
-            } else if (isQuarantinedTab) {
-              buttonClass = 'bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 border border-amber-500/30 font-semibold';
-            }
 
-            return (
-              <button
-                key={st}
-                type="button"
-                id={`filter-tab-${st.toLowerCase()}`}
-                onClick={() => {
-                  setStatusFilter(st);
-                  setPage(1);
-                }}
-                className={`px-3.5 py-1.5 rounded-xl text-xs transition-all whitespace-nowrap flex items-center gap-1.5 ${buttonClass}`}
-              >
-                {isQuarantinedTab && (
-                  <span className={`w-1.5 h-1.5 rounded-full ${isActive ? 'bg-white' : 'bg-amber-400'} animate-pulse`} />
-                )}
-                {st}
-              </button>
-            );
-          })}
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  id={`filter-tab-${st.toLowerCase()}`}
+                  onClick={() => {
+                    setStatusFilter(st);
+                    setPage(1);
+                  }}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs transition-all whitespace-nowrap flex items-center gap-1.5 ${buttonClass}`}
+                >
+                  {isQuarantinedTab && (
+                    <span className={`w-1.5 h-1.5 rounded-full ${isActive ? 'bg-white' : 'bg-amber-400'} animate-pulse`} />
+                  )}
+                  {st}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="w-full sm:w-72">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search by ref, UTR, user email, name..."
+              className="w-full px-3.5 py-1.5 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-purple-500 placeholder-gray-500"
+            />
+          </div>
         </div>
 
         {/* Requests Table */}
@@ -574,6 +710,16 @@ export function AdminWithdrawalsPage() {
                           <div className="font-mono font-bold text-purple-300">
                             {w.withdrawalReference}
                           </div>
+                          {w.utr && (
+                            <div className="font-mono text-[10px] text-amber-300 font-bold mt-0.5">
+                              UTR: {w.utr}
+                            </div>
+                          )}
+                          {w.payoutVerificationSource && (
+                            <div className="text-[10px] text-emerald-400 mt-0.5 truncate max-w-[150px]" title={w.payoutVerificationSource}>
+                              ✓ Verif: {w.payoutVerificationSource}
+                            </div>
+                          )}
                           <div className="font-mono text-[10px] text-gray-500 truncate max-w-[130px]" title={`User ID: ${userId}`}>
                             UID: {userId}
                           </div>
@@ -678,8 +824,8 @@ export function AdminWithdrawalsPage() {
                               </button>
                             ) : (
                               <>
-                                {/* PENDING ACTIONS */}
-                                {w.status === 'PENDING' && (
+                                {/* PENDING / PENDING_ADMIN_APPROVAL ACTIONS */}
+                                {(w.status === 'PENDING' || w.status === 'PENDING_ADMIN_APPROVAL') && (
                                   <>
                                     <button
                                       type="button"
@@ -702,6 +848,18 @@ export function AdminWithdrawalsPage() {
                                     >
                                       Reject
                                     </button>
+                                    <button
+                                      type="button"
+                                      disabled={actionLoading}
+                                      onClick={() => {
+                                        setHoldingItem(w);
+                                        setHoldingNotes('');
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-yellow-600/80 hover:bg-yellow-600 text-white text-[11px] font-bold"
+                                      title="Put withdrawal on hold"
+                                    >
+                                      Hold
+                                    </button>
                                   </>
                                 )}
 
@@ -711,11 +869,27 @@ export function AdminWithdrawalsPage() {
                                     <button
                                       type="button"
                                       disabled={actionLoading}
-                                      onClick={() => handleUpdateStatus(w._id, 'PROCESSING')}
+                                      onClick={() => {
+                                        setProcessingItem(w);
+                                        setProcessingUtr(w.utr || '');
+                                        setProcessingNotes('');
+                                      }}
                                       className="px-2 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-bold"
-                                      title="Move to processing"
+                                      title="Enter Bank UTR & Transition to Processing"
                                     >
-                                      Process
+                                      Enter UTR
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={actionLoading}
+                                      onClick={() => {
+                                        setHoldingItem(w);
+                                        setHoldingNotes('');
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-yellow-600/80 hover:bg-yellow-600 text-white text-[11px] font-bold"
+                                      title="Put withdrawal on hold"
+                                    >
+                                      Hold
                                     </button>
                                     <button
                                       type="button"
@@ -738,20 +912,55 @@ export function AdminWithdrawalsPage() {
                                     <button
                                       type="button"
                                       disabled={actionLoading}
-                                      onClick={() => handleUpdateStatus(w._id, 'COMPLETED')}
+                                      onClick={() => {
+                                        setCompletingItem(w);
+                                        setCompletingUtr(w.utr || '');
+                                        setCompletingVerificationSource('');
+                                        setCompletingNotes('');
+                                      }}
                                       className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold"
-                                      title="Mark Paid (Record payout completion)"
+                                      title="Verify against bank statement and complete payout"
                                     >
-                                      Mark Paid
+                                      Verify & Complete
                                     </button>
                                     <button
                                       type="button"
                                       disabled={actionLoading}
-                                      onClick={() => handleUpdateStatus(w._id, 'FAILED')}
+                                      onClick={() => {
+                                        setRejectingItem(w);
+                                        setRejectionReason('Payout transfer failed at bank; balance refunded to user');
+                                      }}
                                       className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold"
                                       title="Mark Fail & Refund balance to user"
                                     >
                                       Fail & Refund
+                                    </button>
+                                  </>
+                                )}
+
+                                {/* ON_HOLD ACTIONS */}
+                                {w.status === 'ON_HOLD' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={actionLoading}
+                                      onClick={() => handleApprove(w._id)}
+                                      className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold"
+                                      title="Approve request before entering UTR"
+                                    >
+                                      Approve
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={actionLoading}
+                                      onClick={() => {
+                                        setRejectingItem(w);
+                                        setRejectionReason('');
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-[11px] font-bold"
+                                      title="Reject and immediately refund to user"
+                                    >
+                                      Reject
                                     </button>
                                   </>
                                 )}
@@ -763,7 +972,7 @@ export function AdminWithdrawalsPage() {
                                   onClick={() => {
                                     setTransitioningItem(w);
                                     setTargetStatusChoice(w.status);
-                                    setTransitionNotes('');
+                                    setTransitionNotes(w.adminNotes || '');
                                   }}
                                   className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white text-[10px]"
                                   title="Change status manually"
@@ -1464,6 +1673,7 @@ export function AdminWithdrawalsPage() {
                     <option value="APPROVED">APPROVED (Authorized for Processing)</option>
                     <option value="PROCESSING">PROCESSING (Executing Outward Payment)</option>
                     <option value="COMPLETED">COMPLETED (Paid Externally)</option>
+                    <option value="ON_HOLD">ON_HOLD (Temporarily On Hold)</option>
                     <option value="QUARANTINED">QUARANTINED (Hold for Financial Audit)</option>
                     <option value="REJECTED">REJECTED (Refund Balance to User)</option>
                   </select>
@@ -1508,6 +1718,320 @@ export function AdminWithdrawalsPage() {
                     className="flex-1 text-xs font-bold"
                   >
                     {actionLoading ? 'Updating...' : 'Confirm Update'}
+                  </Button>
+                </div>
+              </form>
+            </Card>
+          </div>
+        )}
+
+        {/* PROCESS PAYOUT MODAL (ENTER BANK UTR) */}
+        {processingItem && (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <Card className="max-w-lg w-full p-6 border-purple-800/80 bg-[#0d091a] shadow-2xl">
+              <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-4">
+                <div className="flex items-center gap-2">
+                  <span className="p-2 rounded-xl bg-purple-500/20 text-purple-300 text-lg">🏦</span>
+                  <div>
+                    <h4 className="text-base font-bold text-white">Record Outward Bank Transfer</h4>
+                    <p className="text-xs text-purple-300 font-mono">{processingItem.withdrawalReference}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProcessingItem(null);
+                    setProcessingUtr('');
+                    setProcessingNotes('');
+                  }}
+                  className="text-gray-400 hover:text-white text-2xl font-bold"
+                >
+                  &times;
+                </button>
+              </div>
+
+              {/* Context Summary */}
+              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/5 mb-4 grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <div className="text-gray-400">Amount to Transfer</div>
+                  <div className="font-bold text-emerald-400 text-sm">{formatINR(processingItem.amount)}</div>
+                </div>
+                <div>
+                  <div className="text-gray-400">User / Account Holder</div>
+                  <div className="font-semibold text-white truncate">
+                    {processingItem.payoutDetails?.accountHolderName || processingItem.user?.name || 'User'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-gray-400">Method</div>
+                  <div className="font-bold text-purple-300 uppercase">{processingItem.payoutMethod || 'UPI'}</div>
+                </div>
+                <div>
+                  <div className="text-gray-400">Masked Destination</div>
+                  <div className="font-mono text-gray-300 truncate">
+                    {processingItem.payoutDetails?.maskedIdentifier || processingItem.maskedIdentifier || '******'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-600/50 text-[11px] text-amber-200 mb-4 leading-relaxed">
+                <strong>Financial Compliance Notice: </strong>
+                Entering a bank UTR records the outward transaction and advances the request to{' '}
+                <strong className="text-purple-300">PROCESSING</strong>. It does <strong>not</strong> complete the
+                withdrawal. Completion requires independent verification against the bank statement.
+              </div>
+
+              <form onSubmit={handleProcessPayoutSubmit} className="space-y-4 text-xs">
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    Bank-Generated UTR / IMPS / NEFT Reference Number <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={6}
+                    maxLength={30}
+                    value={processingUtr}
+                    onChange={(e) => setProcessingUtr(e.target.value.toUpperCase())}
+                    placeholder="e.g. 432109876543 or CMS12345678"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white font-mono font-bold text-sm focus:outline-none focus:border-purple-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    Internal Admin Notes (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={processingNotes}
+                    onChange={(e) => setProcessingNotes(e.target.value)}
+                    placeholder="e.g. Initiated via Corporate NetBanking portal"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-purple-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={actionLoading}
+                    onClick={() => {
+                      setProcessingItem(null);
+                      setProcessingUtr('');
+                      setProcessingNotes('');
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={actionLoading || !processingUtr.trim()}
+                  >
+                    {actionLoading ? 'Recording...' : 'Record UTR & Mark Processing'}
+                  </Button>
+                </div>
+              </form>
+            </Card>
+          </div>
+        )}
+
+        {/* VERIFY & COMPLETE PAYOUT MODAL */}
+        {completingItem && (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <Card className="max-w-lg w-full p-6 border-emerald-700/80 bg-[#0d091a] shadow-2xl shadow-emerald-950/60">
+              <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-4">
+                <div className="flex items-center gap-2">
+                  <span className="p-2 rounded-xl bg-emerald-500/20 text-emerald-300 text-lg">✓</span>
+                  <div>
+                    <h4 className="text-base font-bold text-white">Verify & Complete Withdrawal</h4>
+                    <p className="text-xs text-emerald-300 font-mono">{completingItem.withdrawalReference}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompletingItem(null);
+                    setCompletingUtr('');
+                    setCompletingVerificationSource('');
+                    setCompletingNotes('');
+                  }}
+                  className="text-gray-400 hover:text-white text-2xl font-bold"
+                >
+                  &times;
+                </button>
+              </div>
+
+              {/* Context Summary */}
+              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/5 mb-4 grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <div className="text-gray-400">Completed Amount</div>
+                  <div className="font-bold text-emerald-400 text-sm">{formatINR(completingItem.amount)}</div>
+                </div>
+                <div>
+                  <div className="text-gray-400">User</div>
+                  <div className="font-semibold text-white truncate">
+                    {completingItem.user?.name || 'User'}
+                  </div>
+                </div>
+                {completingItem.utr && (
+                  <div>
+                    <div className="text-gray-400">Recorded Bank UTR</div>
+                    <div className="font-mono font-bold text-amber-300">{completingItem.utr}</div>
+                  </div>
+                )}
+                <div>
+                  <div className="text-gray-400">Destination</div>
+                  <div className="font-mono text-gray-300 truncate">
+                    {completingItem.payoutDetails?.maskedIdentifier || completingItem.maskedIdentifier || '******'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-600/50 text-[11px] text-emerald-200 mb-4 leading-relaxed">
+                <strong>Independent Verification Required: </strong>
+                By confirming below, you attest that this outward payment has officially settled and cleared on the corporate bank account. Status will transition to <strong className="text-white">COMPLETED</strong>, Transaction ledger will be finalized, and user totalWithdrawn updated.
+              </div>
+
+              <form onSubmit={handleCompletePayoutSubmit} className="space-y-4 text-xs">
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    Independent Verification Source (Required) <span className="text-rose-400">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={8}
+                    value={completingVerificationSource}
+                    onChange={(e) => setCompletingVerificationSource(e.target.value)}
+                    placeholder="e.g. HDFC Bank Statement Ref #928192 or IMPS Settled Log"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                  />
+                  <p className="text-[10px] text-gray-500 mt-1">
+                    Reference to bank statement, outward transaction batch, or core banking ledger (min 8 characters, distinct from UTR).
+                  </p>
+                </div>
+
+                {!completingItem.utr && (
+                  <div>
+                    <label className="block text-gray-300 font-semibold mb-1">
+                      Bank UTR (If not previously recorded)
+                    </label>
+                    <input
+                      type="text"
+                      value={completingUtr}
+                      onChange={(e) => setCompletingUtr(e.target.value.toUpperCase())}
+                      placeholder="e.g. 432109876543"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    Internal Completion Notes (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={completingNotes}
+                    onChange={(e) => setCompletingNotes(e.target.value)}
+                    placeholder="e.g. Reconciled and verified against 26-Nov statement"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={actionLoading}
+                    onClick={() => {
+                      setCompletingItem(null);
+                      setCompletingUtr('');
+                      setCompletingVerificationSource('');
+                      setCompletingNotes('');
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={actionLoading || !completingVerificationSource.trim()}
+                    className="bg-emerald-600 hover:bg-emerald-500 border-emerald-600 font-bold"
+                  >
+                    {actionLoading ? 'Finalizing...' : 'Confirm Bank Verification & Complete'}
+                  </Button>
+                </div>
+              </form>
+            </Card>
+          </div>
+        )}
+
+        {/* PUT WITHDRAWAL ON HOLD MODAL */}
+        {holdingItem && (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <Card className="max-w-md w-full p-6 border-yellow-800/80 bg-[#0d091a] shadow-2xl">
+              <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-4">
+                <div className="flex items-center gap-2">
+                  <span className="p-2 rounded-xl bg-yellow-500/20 text-yellow-300 text-lg">⏸️</span>
+                  <div>
+                    <h4 className="text-base font-bold text-white">Place Withdrawal On Hold</h4>
+                    <p className="text-xs text-yellow-300 font-mono">{holdingItem.withdrawalReference}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHoldingItem(null);
+                    setHoldingNotes('');
+                  }}
+                  className="text-gray-400 hover:text-white text-2xl font-bold"
+                >
+                  &times;
+                </button>
+              </div>
+
+              <form onSubmit={handleHoldSubmit} className="space-y-4 text-xs">
+                <div>
+                  <label className="block text-gray-300 font-semibold mb-1">
+                    Hold Reason / Administrative Notes
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={holdingNotes}
+                    onChange={(e) => setHoldingNotes(e.target.value)}
+                    placeholder="e.g. Awaiting verification of beneficiary IFSC / Bank holiday delay"
+                    className="w-full px-3 py-2 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-yellow-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={actionLoading}
+                    onClick={() => {
+                      setHoldingItem(null);
+                      setHoldingNotes('');
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={actionLoading}
+                    className="bg-yellow-600 hover:bg-yellow-500 border-yellow-600 font-bold"
+                  >
+                    {actionLoading ? 'Holding...' : 'Place On Hold'}
                   </Button>
                 </div>
               </form>

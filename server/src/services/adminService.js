@@ -128,15 +128,15 @@ export const getAdminOverviewMetrics = async (adminUser = null) => {
       { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
     ]),
     Deposit.aggregate([
-      { $match: { status: { $in: ['pending', 'created'] } } },
+      { $match: { status: { $in: ['pending', 'created', 'PENDING_VERIFICATION', 'ON_HOLD'] } } },
       { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
     ]),
-    Deposit.countDocuments({ status: { $in: ['pending', 'created'] } }),
+    Deposit.countDocuments({ status: { $in: ['pending', 'created', 'PENDING_VERIFICATION', 'ON_HOLD'] } }),
     Withdrawal.aggregate([
       { $match: { status: 'COMPLETED' } },
       { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
     ]),
-    Withdrawal.countDocuments({ status: 'PENDING' }),
+    Withdrawal.countDocuments({ status: { $in: ['PENDING', 'PENDING_ADMIN_APPROVAL'] } }),
     Withdrawal.countDocuments({ status: { $in: ['APPROVED', 'PROCESSING'] } }),
     Withdrawal.countDocuments({
       $or: [
@@ -164,13 +164,13 @@ export const getAdminOverviewMetrics = async (adminUser = null) => {
   // Build authenticated admin profile details
   const adminProfile = adminUser
     ? {
-        id: adminUser._id || adminUser.id,
-        name: adminUser.name || 'Administrator',
-        email: adminUser.email || 'admin@minetrades.com',
-        role: adminUser.role || 'admin',
-        status: adminUser.isActive === false ? 'suspended' : 'active',
-        lastLogin: adminUser.lastLogin || adminUser.updatedAt || adminUser.createdAt || now,
-      }
+      id: adminUser._id || adminUser.id,
+      name: adminUser.name || 'Administrator',
+      email: adminUser.email || 'admin@minetrades.com',
+      role: adminUser.role || 'admin',
+      status: adminUser.isActive === false ? 'suspended' : 'active',
+      lastLogin: adminUser.lastLogin || adminUser.updatedAt || adminUser.createdAt || now,
+    }
     : null;
 
   return {
@@ -466,6 +466,8 @@ export const getAllDepositsAdmin = async (options = {}) => {
       { depositReference: { $regex: q, $options: 'i' } },
       { paymentId: { $regex: q, $options: 'i' } },
       { orderId: { $regex: q, $options: 'i' } },
+      { utr: { $regex: q, $options: 'i' } },
+      { payerName: { $regex: q, $options: 'i' } },
     ];
 
     const matchingUsers = await User.find({
@@ -485,6 +487,7 @@ export const getAllDepositsAdmin = async (options = {}) => {
   const [deposits, total] = await Promise.all([
     Deposit.find(query)
       .populate('user', 'name email referralCode')
+      .populate('reviewedBy', 'name email')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(parseInt(limit, 10)),

@@ -35,8 +35,8 @@ const depositSchema = new mongoose.Schema(
     provider: {
       type: String,
       enum: {
-        values: ['razorpay', 'mock'],
-        message: 'Deposit provider must be either razorpay or mock',
+        values: ['razorpay', 'mock', 'bank_transfer'],
+        message: 'Deposit provider must be razorpay, mock, or bank_transfer',
       },
       default: 'mock',
     },
@@ -50,11 +50,83 @@ const depositSchema = new mongoose.Schema(
       trim: true,
       sparse: true,
     },
+    utr: {
+      type: String,
+      trim: true,
+      sparse: true,
+      index: true,
+    },
+    payerName: {
+      type: String,
+      trim: true,
+    },
+    paymentDate: {
+      type: Date,
+    },
+    receiptNotes: {
+      type: String,
+      trim: true,
+    },
+    receiptUrl: {
+      type: String,
+      trim: true,
+    },
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    reviewedAt: {
+      type: Date,
+      default: null,
+    },
+    adminNotes: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    rejectionReason: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    statusHistory: [
+      {
+        status: {
+          type: String,
+          required: true,
+        },
+        changedBy: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: 'User',
+          default: null,
+        },
+        changedAt: {
+          type: Date,
+          default: Date.now,
+        },
+        notes: {
+          type: String,
+          trim: true,
+          default: '',
+        },
+      },
+    ],
     status: {
       type: String,
       enum: {
-        values: ['created', 'pending', 'completed', 'failed'],
-        message: 'Deposit status must be created, pending, completed, or failed',
+        values: [
+          'created',
+          'pending',
+          'completed',
+          'failed',
+          'PENDING_VERIFICATION',
+          'APPROVED',
+          'REJECTED',
+          'COMPLETED',
+          'ON_HOLD',
+        ],
+        message: 'Invalid deposit status: {VALUE}',
       },
       default: 'created',
       index: true,
@@ -88,6 +160,8 @@ const depositSchema = new mongoose.Schema(
 
 // Compound index for querying user deposits ordered by recency
 depositSchema.index({ user: 1, createdAt: -1 });
+// Unique sparse index for UTR to prevent duplicate bank deposits
+depositSchema.index({ utr: 1 }, { unique: true, sparse: true });
 
 depositSchema.set('toJSON', {
   transform: (doc, ret) => {

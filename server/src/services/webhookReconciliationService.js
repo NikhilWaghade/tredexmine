@@ -152,7 +152,70 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           return { status: 'quarantined', reason: 'deposit_ledger_quarantined' };
         }
 
+        if (
+          deposit.provider === 'bank_transfer' ||
+          ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(deposit.status) ||
+          ((deposit.isTest === true || deposit.provider === 'mock') && process.env.NODE_ENV === 'production')
+        ) {
+          await WebhookEvent.updateOne(
+            { _id: eventDoc._id },
+            {
+              $set: {
+                status: 'quarantined',
+                lastErrorCategory: 'UNSUPPORTED_WEBHOOK_DEPOSIT_STATE',
+                lastErrorMessage: `Webhook reconciliation blocked for deposit ${deposit.depositReference} (provider=${deposit.provider}, status=${deposit.status})`,
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
+              },
+            },
+            sessionOpt
+          );
+          return { status: 'quarantined', reason: 'deposit_requires_manual_or_production_blocked' };
+        }
+
         if (deposit.status === 'created' || deposit.status === 'pending') {
+          if (
+            eventDoc.metadata?.currency &&
+            String(eventDoc.metadata.currency).toUpperCase() !== String(deposit.currency || 'INR').toUpperCase()
+          ) {
+            await WebhookEvent.updateOne(
+              { _id: eventDoc._id },
+              {
+                $set: {
+                  status: 'quarantined',
+                  lastErrorCategory: 'CURRENCY_MISMATCH',
+                  lastErrorMessage: `Currency mismatch during stale webhook reconciliation`,
+                  'metadata.requiresManualReview': true,
+                  'metadata.quarantinedAt': new Date(),
+                },
+              },
+              sessionOpt
+            );
+            return { status: 'quarantined', reason: 'currency_mismatch' };
+          }
+
+          if (
+            !options.isManualAdminResolution &&
+            eventDoc.metadata?.amount !== undefined &&
+            eventDoc.metadata?.amount !== null &&
+            Number(eventDoc.metadata.amount) !== Math.round(Number(deposit.amount) * 100)
+          ) {
+            await WebhookEvent.updateOne(
+              { _id: eventDoc._id },
+              {
+                $set: {
+                  status: 'quarantined',
+                  lastErrorCategory: 'AMOUNT_MISMATCH',
+                  lastErrorMessage: `Amount mismatch during stale webhook reconciliation`,
+                  'metadata.requiresManualReview': true,
+                  'metadata.quarantinedAt': new Date(),
+                },
+              },
+              sessionOpt
+            );
+            return { status: 'quarantined', reason: 'amount_mismatch' };
+          }
+
           // Safe atomic single-winner credit via walletService with session propagation
           const creditResult = await processDepositCredit({
             deposit,
@@ -221,6 +284,31 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
             sessionOpt
           );
           return { status: 'processed', reason: 'plan_already_active' };
+        }
+
+        const expectedAmountPaise = payment.amountInPaise ?? Math.round(Number(payment.amount) * 100);
+        if (
+          (eventDoc.metadata?.currency &&
+            String(eventDoc.metadata.currency).toUpperCase() !== String(payment.currency || 'INR').toUpperCase()) ||
+          (!options.isManualAdminResolution &&
+            eventDoc.metadata?.amount !== undefined &&
+            eventDoc.metadata?.amount !== null &&
+            Number(eventDoc.metadata.amount) !== expectedAmountPaise)
+        ) {
+          await WebhookEvent.updateOne(
+            { _id: eventDoc._id },
+            {
+              $set: {
+                status: 'quarantined',
+                lastErrorCategory: 'AMOUNT_OR_CURRENCY_MISMATCH',
+                lastErrorMessage: 'Payment amount or currency mismatch during stale webhook reconciliation',
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
+              },
+            },
+            sessionOpt
+          );
+          return { status: 'quarantined', reason: 'payment_metadata_mismatch' };
         }
 
         await activatePlanForPayment(payment, paymentId || '', '', { session });
@@ -754,7 +842,11 @@ export const resolveQuarantinedWebhookEventAdmin = async (adminId, eventIdentifi
     // 8. Execute domain reconciliation passing the active session
     let reconciliationResult;
     try {
-      reconciliationResult = await reconcileSingleStaleWebhookEvent(claimed, { maxAttempts: 999, session });
+      reconciliationResult = await reconcileSingleStaleWebhookEvent(claimed, {
+        maxAttempts: 999,
+        session,
+        isManualAdminResolution: true,
+      });
     } catch (recErr) {
       reconciliationResult = { status: 'failed', error: recErr.message };
     }

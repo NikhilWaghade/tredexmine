@@ -111,6 +111,13 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
   const [depositsLoading, setDepositsLoading] = useState(false);
   const [reconcilingRef, setReconcilingRef] = useState(null);
 
+  // Deposit Review Modal State
+  const [depositActionModal, setDepositActionModal] = useState(null); // { type: 'approve'|'reject'|'hold', deposit }
+  const [depositActionNotes, setDepositActionNotes] = useState('');
+  const [depositVerificationSource, setDepositVerificationSource] = useState('');
+  const [depositRejectionReason, setDepositRejectionReason] = useState('');
+  const [depositActionLoading, setDepositActionLoading] = useState(false);
+
   // State for Referrals tab
   const [referrals, setReferrals] = useState([]);
   const [referralsTotal, setReferralsTotal] = useState(0);
@@ -262,6 +269,74 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
       });
     } finally {
       setReconcilingRef(null);
+    }
+  };
+
+  // Handle Admin Review Actions on Deposits (Approve, Reject, Hold)
+  const handleExecuteDepositAction = async (e) => {
+    e.preventDefault();
+    if (!depositActionModal || depositActionLoading) return;
+    const { type, deposit } = depositActionModal;
+
+    if (type === 'approve' && (!depositVerificationSource.trim() || depositVerificationSource.trim().length < 8)) {
+      alert('Please enter independent bank settlement evidence (e.g. bank statement reference, min 8 characters).');
+      return;
+    }
+
+    if (type === 'reject' && (!depositRejectionReason.trim() || depositRejectionReason.trim().length < 3)) {
+      alert('Please provide a descriptive reason for rejecting this deposit (at least 3 characters).');
+      return;
+    }
+
+    setDepositActionLoading(true);
+    setFeedback(null);
+    try {
+      if (type === 'approve') {
+        const res = await adminService.approveDeposit(deposit._id, {
+          verificationSource: depositVerificationSource.trim(),
+          adminNotes: depositActionNotes.trim() || undefined,
+        });
+        if (res.success) {
+          setFeedback({
+            type: 'success',
+            message: `Deposit ${deposit.depositReference} verified and approved! Wallet credited ${formatINR(deposit.amount)} and Transaction ledger record sealed.`,
+          });
+        }
+      } else if (type === 'reject') {
+        const res = await adminService.rejectDeposit(deposit._id, {
+          reason: depositRejectionReason.trim(),
+          rejectionReason: depositRejectionReason.trim(),
+          adminNotes: depositActionNotes.trim() || undefined,
+        });
+        if (res.success) {
+          setFeedback({
+            type: 'success',
+            message: `Deposit ${deposit.depositReference} rejected. No wallet credit issued. Reason recorded.`,
+          });
+        }
+      } else if (type === 'hold') {
+        const res = await adminService.holdDeposit(deposit._id, {
+          adminNotes: depositActionNotes.trim() || undefined,
+        });
+        if (res.success) {
+          setFeedback({
+            type: 'success',
+            message: `Deposit ${deposit.depositReference} put ON_HOLD pending further inquiry.`,
+          });
+        }
+      }
+      setDepositActionModal(null);
+      setDepositActionNotes('');
+      setDepositVerificationSource('');
+      setDepositRejectionReason('');
+      await fetchDeposits();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err.response?.data?.message || err.message || 'Deposit action failed',
+      });
+    } finally {
+      setDepositActionLoading(false);
     }
   };
 
@@ -1068,7 +1143,7 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
                     setDepositsSearch(e.target.value);
                     setDepositsPage(1);
                   }}
-                  placeholder="Search by reference, payment ID, user..."
+                  placeholder="Search by reference, UTR, payer, user..."
                   className="px-3.5 py-2 rounded-xl bg-black/60 border border-white/10 text-white text-xs w-full sm:w-80 focus:outline-none focus:border-purple-500"
                 />
                 <select
@@ -1080,10 +1155,12 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
                   className="px-3 py-2 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-purple-500"
                 >
                   <option value="all">All Statuses</option>
-                  <option value="completed">Completed</option>
-                  <option value="pending">Pending</option>
+                  <option value="PENDING_VERIFICATION">Pending Verification (Bank)</option>
+                  <option value="completed">Completed / Verified</option>
+                  <option value="ON_HOLD">On Hold</option>
+                  <option value="REJECTED">Rejected</option>
+                  <option value="pending">Pending (Gateway)</option>
                   <option value="failed">Failed</option>
-                  <option value="created">Created</option>
                 </select>
               </div>
               <div className="text-xs text-gray-400">
@@ -1096,14 +1173,14 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
                 <table className="w-full text-left text-xs">
                   <thead className="bg-white/[0.04] text-gray-400 uppercase font-semibold border-b border-white/5">
                     <tr>
-                      <th className="px-5 py-4">Reference</th>
+                      <th className="px-5 py-4">Reference & UTR</th>
                       <th className="px-5 py-4">User</th>
                       <th className="px-5 py-4">Amount</th>
-                      <th className="px-5 py-4">Provider</th>
+                      <th className="px-5 py-4">Provider / Payer</th>
                       <th className="px-5 py-4">Status</th>
-                      <th className="px-5 py-4">Creation Date</th>
-                      <th className="px-5 py-4">Verified Date</th>
-                      <th className="px-5 py-4 text-right">Reconcile</th>
+                      <th className="px-5 py-4">Dates</th>
+                      <th className="px-5 py-4">Review Notes</th>
+                      <th className="px-5 py-4 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5">
@@ -1120,10 +1197,15 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
                         <tr key={d._id} className="hover:bg-white/[0.02]">
                           <td className="px-5 py-4 font-mono">
                             <div className="font-bold text-purple-300">{d.depositReference}</div>
+                            {d.utr && (
+                              <div className="text-[10px] text-amber-300 font-mono mt-0.5">
+                                UTR: {d.utr}
+                              </div>
+                            )}
                             {d.paymentId && (
                               <div className="text-[10px] text-gray-400 font-mono">PID: {d.paymentId}</div>
                             )}
-                            {d.orderId && !d.paymentId && (
+                            {d.orderId && !d.paymentId && !d.utr && (
                               <div className="text-[10px] text-gray-500 font-mono">OID: {d.orderId}</div>
                             )}
                           </td>
@@ -1132,38 +1214,119 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
                             <div className="text-[11px] text-gray-400">{d.user?.email}</div>
                           </td>
                           <td className="px-5 py-4 font-bold text-emerald-400 text-sm">
-                            {formatINR(d.amount)}
+                            +{formatINR(d.amount)}
                           </td>
-                          <td className="px-5 py-4 uppercase font-semibold text-gray-300">
-                            {d.provider}
+                          <td className="px-5 py-4 text-gray-300">
+                            <div className="uppercase font-semibold text-[11px]">
+                              {d.provider === 'bank_transfer' ? 'Bank Transfer' : d.provider}
+                            </div>
+                            {d.payerName && (
+                              <div className="text-[10px] text-gray-400 font-normal">
+                                Payer: {d.payerName}
+                              </div>
+                            )}
                           </td>
                           <td className="px-5 py-4">
                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                              d.status === 'completed'
+                              d.status === 'completed' || d.status === 'COMPLETED'
                                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                : d.status === 'pending' || d.status === 'created'
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                                : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                : d.status === 'PENDING_VERIFICATION'
+                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 animate-pulse'
+                                : d.status === 'ON_HOLD'
+                                ? 'bg-orange-500/20 text-orange-300 border border-orange-500/40'
+                                : d.status === 'REJECTED' || d.status === 'failed' || d.status === 'FAILED'
+                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                : 'bg-zinc-800 text-zinc-300 border border-zinc-700'
                             }`}>
-                              {d.status}
+                              {d.status === 'PENDING_VERIFICATION' ? 'PENDING VERIFICATION' : d.status}
                             </span>
                           </td>
-                          <td className="px-5 py-4 text-gray-400 whitespace-nowrap">
-                            {formatDate(d.createdAt)}
+                          <td className="px-5 py-4 text-gray-400 text-[11px] whitespace-nowrap">
+                            <div>Submitted: {formatDate(d.createdAt)}</div>
+                            {d.paymentDate && (
+                              <div className="text-[10px] text-gray-500">Paid: {formatDate(d.paymentDate)}</div>
+                            )}
+                            {d.creditedAt && (
+                              <div className="text-[10px] text-emerald-400/80">Credited: {formatDate(d.creditedAt)}</div>
+                            )}
                           </td>
-                          <td className="px-5 py-4 text-gray-400 whitespace-nowrap">
-                            {formatDate(d.creditedAt)}
+                          <td className="px-5 py-4 text-gray-400 text-[11px] max-w-xs">
+                            {d.rejectionReason && (
+                              <div className="text-rose-400">
+                                <span className="font-semibold">Rejection:</span> {d.rejectionReason}
+                              </div>
+                            )}
+                            {d.adminNotes && (
+                              <div className="text-gray-300">
+                                <span className="font-semibold">Notes:</span> {d.adminNotes}
+                              </div>
+                            )}
+                            {d.reviewedBy && (
+                              <div className="text-[10px] text-gray-500 mt-0.5">
+                                Reviewed by: {d.reviewedBy.name || d.reviewedBy.email || 'Admin'}
+                              </div>
+                            )}
+                            {!d.rejectionReason && !d.adminNotes && !d.reviewedBy && (
+                              <span className="text-gray-600">—</span>
+                            )}
                           </td>
                           <td className="px-5 py-4 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleReconcileDeposit(d.depositReference)}
-                              disabled={reconcilingRef === d.depositReference}
-                              className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-[11px] font-semibold border border-white/10 transition-colors disabled:opacity-50"
-                              title="Reconcile with authoritative ledger"
-                            >
-                              {reconcilingRef === d.depositReference ? 'Reconciling...' : 'Reconcile'}
-                            </button>
+                            <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                              {(d.status === 'PENDING_VERIFICATION' || d.status === 'ON_HOLD' || d.status === 'pending' || d.status === 'created') && (
+                                <>
+                                  {(d.provider === 'bank_transfer' && (d.status === 'PENDING_VERIFICATION' || d.status === 'ON_HOLD')) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDepositActionModal({ type: 'approve', deposit: d });
+                                        setDepositActionNotes('');
+                                        setDepositVerificationSource('');
+                                        setDepositRejectionReason('');
+                                      }}
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shadow-sm shadow-emerald-950/40 transition-colors"
+                                      title="Approve deposit and credit user wallet"
+                                    >
+                                      Approve
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDepositActionModal({ type: 'reject', deposit: d });
+                                      setDepositActionNotes('');
+                                      setDepositRejectionReason('');
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-[11px] font-bold shadow-sm shadow-rose-950/40 transition-colors"
+                                    title="Reject deposit (No wallet credit)"
+                                  >
+                                    Reject
+                                  </button>
+                                  {d.status !== 'ON_HOLD' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDepositActionModal({ type: 'hold', deposit: d });
+                                        setDepositActionNotes('');
+                                        setDepositRejectionReason('');
+                                      }}
+                                      className="px-2 py-1 rounded-lg bg-yellow-600/80 hover:bg-yellow-600 text-white text-[11px] font-semibold transition-colors"
+                                      title="Put deposit on hold"
+                                    >
+                                      Hold
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleReconcileDeposit(d.depositReference)}
+                                disabled={reconcilingRef === d.depositReference}
+                                className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-[11px] font-semibold border border-white/10 transition-colors disabled:opacity-50"
+                                title="Reconcile with authoritative ledger"
+                              >
+                                {reconcilingRef === d.depositReference ? 'Reconciling...' : 'Reconcile'}
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))
@@ -1442,6 +1605,158 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
         {activeTab === 'quarantine' && (
           <div>
             <AdminWithdrawalsPage />
+          </div>
+        )}
+
+        {/* DEPOSIT ACTION REVIEW MODAL (APPROVE / REJECT / HOLD) */}
+        {depositActionModal && (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <Card className="max-w-lg w-full p-6 border-purple-800/60 bg-[#0d091a] shadow-2xl shadow-purple-950/80">
+              <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-4">
+                <div className="flex items-center gap-2">
+                  <span className="text-xl">
+                    {depositActionModal.type === 'approve' ? '✅' : depositActionModal.type === 'reject' ? '❌' : '⏸️'}
+                  </span>
+                  <div>
+                    <h4 className="text-base font-bold text-white capitalize">
+                      {depositActionModal.type} Bank Deposit
+                    </h4>
+                    <p className="text-[11px] text-gray-400">
+                      Ref: {depositActionModal.deposit.depositReference}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDepositActionModal(null)}
+                  disabled={depositActionLoading}
+                  className="text-gray-400 hover:text-white text-xl font-bold px-2"
+                >
+                  &times;
+                </button>
+              </div>
+
+              {/* Deposit Details Summary */}
+              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/5 mb-4 grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <div className="text-gray-400">Amount</div>
+                  <div className="font-bold text-emerald-400 text-sm">
+                    {formatINR(depositActionModal.deposit.amount)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-gray-400">User</div>
+                  <div className="font-semibold text-white truncate">
+                    {depositActionModal.deposit.user?.name || 'User'}
+                  </div>
+                </div>
+                {depositActionModal.deposit.utr && (
+                  <div>
+                    <div className="text-gray-400">Bank UTR</div>
+                    <div className="font-mono font-bold text-amber-300">
+                      {depositActionModal.deposit.utr}
+                    </div>
+                  </div>
+                )}
+                {depositActionModal.deposit.payerName && (
+                  <div>
+                    <div className="text-gray-400">Payer Name</div>
+                    <div className="font-semibold text-white">
+                      {depositActionModal.deposit.payerName}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {depositActionModal.type === 'approve' && (
+                <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-800/40 text-emerald-300 text-xs mb-4">
+                  <strong>Notice:</strong> Approving will immediately credit{' '}
+                  <span className="font-bold text-white">{formatINR(depositActionModal.deposit.amount)}</span> to the
+                  user&apos;s authoritative wallet balance and create a verified ledger entry.
+                </div>
+              )}
+
+              {depositActionModal.type === 'reject' && (
+                <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-800/40 text-rose-300 text-xs mb-4">
+                  <strong>Notice:</strong> Rejecting will mark the deposit as REJECTED. No wallet balance will be
+                  credited.
+                </div>
+              )}
+
+              <form onSubmit={handleExecuteDepositAction} className="space-y-4">
+                {depositActionModal.type === 'approve' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-300 mb-1">
+                      Bank Statement / Settlement Reference (Required) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={8}
+                      value={depositVerificationSource}
+                      onChange={(e) => setDepositVerificationSource(e.target.value)}
+                      placeholder="e.g. HDFC Bank Statement Ref #928192 (Settled)"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-emerald-500"
+                    />
+                    <p className="text-[10px] text-gray-400 mt-1">
+                      Must reference your corporate bank statement or settlement batch (not just the user&apos;s UTR).
+                    </p>
+                  </div>
+                )}
+
+                {depositActionModal.type === 'reject' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-300 mb-1">
+                      Rejection Reason (Required) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      value={depositRejectionReason}
+                      onChange={(e) => setDepositRejectionReason(e.target.value)}
+                      placeholder="e.g. UTR not found on corporate bank statement"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-rose-500"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-300 mb-1">
+                    Internal Admin Notes (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={depositActionNotes}
+                    onChange={(e) => setDepositActionNotes(e.target.value)}
+                    placeholder="e.g. Verified against HDFC statement dated 26-Nov"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/10 text-white text-xs focus:outline-none focus:border-purple-500"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={depositActionLoading}
+                    onClick={() => setDepositActionModal(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant={depositActionModal.type === 'reject' ? 'danger' : 'primary'}
+                    size="sm"
+                    disabled={depositActionLoading}
+                  >
+                    {depositActionLoading
+                      ? 'Processing...'
+                      : `Confirm ${depositActionModal.type.charAt(0).toUpperCase() + depositActionModal.type.slice(1)}`}
+                  </Button>
+                </div>
+              </form>
+            </Card>
           </div>
         )}
       </Container>

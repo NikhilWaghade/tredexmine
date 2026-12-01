@@ -18,6 +18,14 @@ import {
   rejectWithdrawalAdmin,
   updateWithdrawalStatusAdmin,
   revealWithdrawalPayoutAdmin,
+  getBankTransferConfigService,
+  submitBankDepositRequest,
+  approveDepositAdmin,
+  rejectDepositAdmin,
+  holdDepositAdmin,
+  processWithdrawalAdmin,
+  completeWithdrawalAdmin,
+  holdWithdrawalAdmin,
 } from '../services/walletService.js';
 
 /**
@@ -339,11 +347,25 @@ export const rejectWithdrawalAdminController = async (req, res, next) => {
  */
 export const updateWithdrawalStatusAdminController = async (req, res, next) => {
   try {
+    if (!req.user || req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: only administrators can update withdrawal status',
+      });
+    }
+
     const adminId = req.user._id;
     const { id } = req.params;
-    const { status, adminNotes } = req.body;
+    const { status, adminNotes, utr, verificationSource, bankStatementRef, verifiedAmount } = req.body || {};
 
-    const result = await updateWithdrawalStatusAdmin(adminId, id, { status, adminNotes });
+    const result = await updateWithdrawalStatusAdmin(adminId, id, {
+      status,
+      adminNotes,
+      utr,
+      verificationSource,
+      bankStatementRef,
+      verifiedAmount,
+    });
     return res.status(200).json(result);
   } catch (error) {
     if (error.statusCode) {
@@ -489,6 +511,261 @@ export const revealWithdrawalPayoutAdminController = async (req, res, next) => {
   }
 };
 
+/**
+ * Get public bank transfer configuration and business bank account details
+ * @route GET /api/v1/wallet/bank-transfer/config
+ */
+export const getBankTransferConfigController = async (req, res, next) => {
+  try {
+    const config = await getBankTransferConfigService();
+    return res.status(200).json({
+      success: true,
+      config,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * User submits manual bank transfer deposit with UTR reference
+ * @route POST /api/v1/wallet/deposit/bank-transfer
+ */
+export const submitBankDepositController = async (req, res, next) => {
+  try {
+    const userId = req.user._id;
+    const { amount, utr, paymentDate, payerName, receiptNotes, receiptUrl, idempotencyKey } = req.body;
+
+    const result = await submitBankDepositRequest(userId, {
+      amount,
+      utr,
+      paymentDate,
+      payerName,
+      receiptNotes,
+      receiptUrl,
+      idempotencyKey,
+    });
+
+    return res.status(201).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Admin: Approve a manual bank deposit and credit wallet atomically
+ * @route PATCH /api/v1/wallet/admin/deposits/:id/approve
+ */
+export const approveDepositAdminController = async (req, res, next) => {
+  try {
+    if (!req.user || req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: only administrators can approve deposits',
+      });
+    }
+
+    const adminId = req.user._id;
+    const { id } = req.params;
+    const { adminNotes, verificationSource, bankStatementRef, verifiedAmount } = req.body || {};
+
+    const result = await approveDepositAdmin(adminId, id, {
+      adminNotes,
+      verificationSource,
+      bankStatementRef,
+      verifiedAmount,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Admin: Reject a manual bank deposit (never credits wallet)
+ * @route PATCH /api/v1/wallet/admin/deposits/:id/reject
+ */
+export const rejectDepositAdminController = async (req, res, next) => {
+  try {
+    if (!req.user || req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: only administrators can reject deposits',
+      });
+    }
+
+    const adminId = req.user._id;
+    const { id } = req.params;
+
+    const providedReason = req.body?.reason ?? req.body?.rejectionReason;
+    let reason = 'Rejected by administrator';
+
+    if (providedReason !== undefined && providedReason !== null) {
+      if (typeof providedReason !== 'string' || providedReason.trim().length < 3) {
+        return res.status(400).json({
+          success: false,
+          message: 'Rejection reason is required (min 3 characters)',
+        });
+      }
+      reason = providedReason.trim();
+    }
+
+    const adminNotes = req.body?.adminNotes ? String(req.body.adminNotes).trim() : undefined;
+
+    const result = await rejectDepositAdmin(adminId, id, {
+      reason,
+      adminNotes,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Admin: Put deposit ON_HOLD for review
+ * @route PATCH /api/v1/wallet/admin/deposits/:id/hold
+ */
+export const holdDepositAdminController = async (req, res, next) => {
+  try {
+    if (!req.user || req.user.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: only administrators can put deposits on hold',
+      });
+    }
+
+    const adminId = req.user._id;
+    const { id } = req.params;
+    const { adminNotes } = req.body || {};
+
+    const result = await holdDepositAdmin(adminId, id, { adminNotes });
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Admin: Process withdrawal payout by entering bank UTR
+ * @route PATCH /api/v1/wallet/admin/withdrawals/:id/process
+ */
+export const processWithdrawalAdminController = async (req, res, next) => {
+  try {
+    const adminId = req.user._id;
+    const { id } = req.params;
+    const { utr, adminNotes } = req.body;
+
+    if (!utr || typeof utr !== 'string' || utr.trim().length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Bank-generated UTR/reference number is required (min 6 characters)',
+      });
+    }
+
+    const result = await processWithdrawalAdmin(adminId, id, { utr, adminNotes });
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Admin: Complete withdrawal after independent bank statement verification
+ * @route PATCH /api/v1/wallet/admin/withdrawals/:id/complete
+ */
+export const completeWithdrawalAdminController = async (req, res, next) => {
+  try {
+    const adminId = req.user._id;
+    const { id } = req.params;
+    const { utr, verificationSource, bankStatementRef, verifiedAmount, adminNotes } = req.body || {};
+
+    const hasEvidence =
+      (typeof verificationSource === 'string' && verificationSource.trim().length > 0) ||
+      (typeof bankStatementRef === 'string' && bankStatementRef.trim().length > 0);
+
+    if (!hasEvidence) {
+      return res.status(400).json({
+        success: false,
+        message: 'Independent bank-side settlement evidence is required to complete withdrawal',
+      });
+    }
+
+    const result = await completeWithdrawalAdmin(adminId, id, {
+      utr,
+      verificationSource,
+      bankStatementRef,
+      verifiedAmount,
+      adminNotes,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Admin: Put withdrawal ON_HOLD for review
+ * @route PATCH /api/v1/wallet/admin/withdrawals/:id/hold
+ */
+export const holdWithdrawalAdminController = async (req, res, next) => {
+  try {
+    const adminId = req.user._id;
+    const { id } = req.params;
+    const { adminNotes } = req.body;
+
+    const result = await holdWithdrawalAdmin(adminId, id, { adminNotes });
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
 export default {
   getWallet,
   getTransactions,
@@ -508,4 +785,12 @@ export default {
   rejectWithdrawalAdminController,
   updateWithdrawalStatusAdminController,
   revealWithdrawalPayoutAdminController,
+  getBankTransferConfigController,
+  submitBankDepositController,
+  approveDepositAdminController,
+  rejectDepositAdminController,
+  holdDepositAdminController,
+  processWithdrawalAdminController,
+  completeWithdrawalAdminController,
+  holdWithdrawalAdminController,
 };

@@ -37,17 +37,40 @@ const withdrawalSchema = new mongoose.Schema(
       enum: {
         values: [
           'PENDING',
+          'PENDING_ADMIN_APPROVAL',
           'APPROVED',
           'REJECTED',
           'PROCESSING',
           'COMPLETED',
           'FAILED',
           'CANCELLED',
+          'ON_HOLD',
+          'QUARANTINED',
         ],
         message: 'Invalid withdrawal status: {VALUE}',
       },
       default: 'PENDING',
       index: true,
+    },
+    utr: {
+      type: String,
+      trim: true,
+      sparse: true,
+      index: true,
+    },
+    payoutVerificationSource: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    payoutVerifiedAt: {
+      type: Date,
+      default: null,
+    },
+    payoutVerifiedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
     },
     idempotencyKey: {
       type: String,
