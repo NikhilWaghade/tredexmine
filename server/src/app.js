@@ -1,3 +1,4 @@
+
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -11,73 +12,153 @@ import { notFoundMiddleware, errorMiddleware } from './middleware/index.js';
 
 const app = express();
 
-// Trust reverse proxy (e.g. AWS ALB, Cloudflare, NGINX) in production/staging
-// Ensures req.ip accurately reflects the true client IP via X-Forwarded-For
+// Trust reverse proxy (Render, AWS ALB, Cloudflare, NGINX).
+// Ensures req.ip accurately reflects the client IP.
 if (process.env.NODE_ENV === 'production') {
   app.set('trust proxy', 1);
 }
 
-// Security HTTP headers
-app.use(helmet());
+/**
+ * Normalize frontend origins.
+ * Removes trailing slashes and normalizes hostname casing.
+ */
+const normalizeOrigin = (value) => {
+  if (!value || typeof value !== 'string') return null;
+
+  try {
+    return new URL(value.trim()).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+};
 
 /**
  * CORS Allow-list
  *
- * Supports multiple origins via CLIENT_URL and STAGING_CLIENT_URL env vars.
- * Development localhost origins are always included.
+ * Production:
+ * - https://minetrades.in
+ * - https://www.minetrades.in
  *
- * Cookie sameSite is 'lax' (not 'strict') by design:
- *   'strict' would break OAuth redirect flows and cross-tab navigation because
- *   browsers strip same-site=strict cookies on top-level cross-site navigations,
- *   meaning users landing from email links or OAuth providers would lose their
- *   session.  'lax' provides CSRF protection for state-mutating methods (POST,
- *   PATCH, DELETE) while allowing safe top-level navigations.
+ * Legacy frontend:
+ * - https://minetrades-client.vercel.app
+ *
+ * Development:
+ * - localhost origins
+ *
+ * Additional origins:
+ * - CLIENT_URL
+ * - STAGING_CLIENT_URL
  */
 const getAllowedOrigins = () => {
   const origins = new Set([
+    // Production frontend domains
+    'https://minetrades.in',
+    'https://www.minetrades.in',
+
+    // Legacy Vercel frontend
+    'https://minetrades-client.vercel.app',
+
+    // Local development
     'http://localhost:5173',
     'http://127.0.0.1:5173',
     'http://localhost:3000',
     'http://127.0.0.1:3000',
-    'https://minetrades-client.vercel.app',
-    'https://minetrades.onrender.com',
   ]);
-  if (process.env.CLIENT_URL) origins.add(process.env.CLIENT_URL.trim().replace(/\/+$/, ''));
-  if (process.env.STAGING_CLIENT_URL) origins.add(process.env.STAGING_CLIENT_URL.trim().replace(/\/+$/, ''));
+
+  const configuredOrigins = [
+    process.env.CLIENT_URL,
+    process.env.STAGING_CLIENT_URL,
+  ];
+
+  for (const configuredOrigin of configuredOrigins) {
+    const normalizedOrigin = normalizeOrigin(configuredOrigin);
+
+    if (normalizedOrigin) {
+      origins.add(normalizedOrigin);
+    } else if (configuredOrigin) {
+      console.warn(
+        `[CORS] Ignoring invalid configured origin: ${configuredOrigin}`
+      );
+    }
+  }
+
   return origins;
 };
 
+/**
+ * CORS middleware
+ *
+ * Must execute before API routes and rate limiting
+ * so browser OPTIONS preflight requests are handled first.
+ */
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow server-to-server requests (no Origin header)
-      if (!origin) return callback(null, true);
-      if (getAllowedOrigins().has(origin)) return callback(null, true);
-      const corsErr = new Error(`CORS policy: origin '${origin}' is not allowed`);
-      corsErr.statusCode = 403;
-      callback(corsErr);
+      // Allow requests without Origin (server-to-server / CLI).
+      if (!origin) {
+        return callback(null, true);
+      }
+
+      const normalizedOrigin = normalizeOrigin(origin);
+
+      if (normalizedOrigin && getAllowedOrigins().has(normalizedOrigin)) {
+        return callback(null, true);
+      }
+
+      const corsError = new Error(
+        `CORS policy: origin '${origin}' is not allowed`
+      );
+
+      corsError.statusCode = 403;
+
+      return callback(corsError);
     },
+
     credentials: true,
+
+    methods: [
+      'GET',
+      'HEAD',
+      'POST',
+      'PUT',
+      'PATCH',
+      'DELETE',
+      'OPTIONS',
+    ],
+
+    optionsSuccessStatus: 204,
   })
 );
 
+// Security HTTP headers
+app.use(helmet());
+
 // HTTP request logging
 if (process.env.NODE_ENV !== 'test') {
-  app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
+  app.use(
+    morgan(
+      process.env.NODE_ENV === 'production' ? 'combined' : 'dev'
+    )
+  );
 }
 
 // Request Rate Limiting
 const globalLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // Limit each IP to 100 requests per 15 minutes
+  windowMs: 15 * 60 * 1000,
+  max: 100,
   standardHeaders: true,
   legacyHeaders: false,
-  // Skip rate limiting in non-production environments (prevents shared in-memory counter collisions in tests)
-  skip: () => process.env.NODE_ENV !== 'production', message: {
+
+  // Skip rate limiting outside production.
+  skip: () => process.env.NODE_ENV !== 'production',
+
+  message: {
     success: false,
-    message: 'Too many requests from this IP, please try again after 15 minutes.',
+    message:
+      'Too many requests from this IP. Please try again after 15 minutes.',
   },
 });
+
 app.use('/api', globalLimiter);
 
 // Body Parsers & Cookie Parser
@@ -90,15 +171,20 @@ app.use(
   })
 );
 
+app.use(
+  express.urlencoded({
+    extended: true,
+    limit: '10mb',
+  })
+);
 
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(cookieParser());
 
-
-app.get("/", (req, res) => {
+// Root health endpoint
+app.get('/', (req, res) => {
   res.status(200).json({
     success: true,
-    message: "TreadExMine API is running",
+    message: 'TreadExMine API is running',
   });
 });
 
