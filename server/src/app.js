@@ -93,6 +93,7 @@ const getAllowedOrigins = () => {
  * Must execute before API routes and rate limiting
  * so browser OPTIONS preflight requests are handled first.
  */
+
 app.use(
   cors({
     origin: (origin, callback) => {
@@ -103,7 +104,10 @@ app.use(
 
       const normalizedOrigin = normalizeOrigin(origin);
 
-      if (normalizedOrigin && getAllowedOrigins().has(normalizedOrigin)) {
+      if (
+        normalizedOrigin &&
+        getAllowedOrigins().has(normalizedOrigin)
+      ) {
         return callback(null, true);
       }
 
@@ -128,9 +132,16 @@ app.use(
       'OPTIONS',
     ],
 
+    // Allow frontend JavaScript to read these response headers.
+    exposedHeaders: [
+      'x-rtb-fingerprint-id',
+      'request-id',
+    ],
+
     optionsSuccessStatus: 204,
   })
 );
+
 
 // Security HTTP headers
 app.use(helmet());
