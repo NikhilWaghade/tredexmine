@@ -2,7 +2,7 @@
  * CSRF Protection Middleware for Cookie-based Authentication Endpoints (/refresh, /logout)
  *
  * Enforces defense-in-depth:
- * 1. Blocks cross-site requests via Sec-Fetch-Site fetch metadata.
+ * 1. Uses exact Origin/Referer allowlisting; cross-site metadata alone is not rejected.
  * 2. Strictly validates Origin and Referer headers against permitted frontend origins.
  * 3. Permits non-browser programmatic clients (CLI tools, server-to-server, test runner).
  */
@@ -38,15 +38,8 @@ const getAllowedOrigins = () => {
  * Validate incoming request for CSRF indicators
  */
 export const validateAuthCsrf = (req, res, next) => {
-  // 1. Check Fetch Metadata (Sec-Fetch-Site)
-  const secFetchSite = req.headers['sec-fetch-site'];
-  if (secFetchSite && secFetchSite.toLowerCase() === 'cross-site') {
-    return res.status(403).json({
-      success: false,
-      message: '[SECURITY ERROR] Cross-site request blocked by CSRF protection',
-    });
-  }
-
+  // Cross-site frontend/backend deployments are valid when the exact Origin
+  // is explicitly allowlisted. Do not reject Sec-Fetch-Site by itself.
   const allowedOrigins = getAllowedOrigins();
 
   // 2. Validate Origin header if present (browsers always send this on POST)

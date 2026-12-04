@@ -187,6 +187,7 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
   /* ==========================================================================
      1. LOGIN & REGISTRATION RESPONSE SECURITY & COOKIE OPTIONS
      ========================================================================== */
+
   describe('Login & Registration Response Security', () => {
     it('login sets httpOnly cookie and never exposes refreshToken in JSON response', async () => {
       const req = {
@@ -209,7 +210,7 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
       assert.strictEqual(res.jsonData.data.refreshToken, undefined);
       assert.strictEqual(JSON.stringify(res.jsonData).includes('refreshToken'), false);
 
-      // Cookie must be set with httpOnly, path: '/api/v1/auth', and maxAge
+      // Cookie security options
       const cookie = res.cookies.refreshToken;
       assert.ok(cookie);
       assert.strictEqual(cookie.options.httpOnly, true);
@@ -233,6 +234,31 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
       assert.notStrictEqual(foundDbRecord.tokenHash, rawToken);
       assert.strictEqual(foundDbRecord.isRevoked, false);
       assert.ok(foundDbRecord.family);
+    });
+
+    it('uses secure cross-site cookie options in production', () => {
+      const originalNodeEnv = process.env.NODE_ENV;
+
+      try {
+        process.env.NODE_ENV = 'production';
+
+        const cookieOptions = getRefreshCookieOptions();
+
+        assert.strictEqual(cookieOptions.httpOnly, true);
+        assert.strictEqual(cookieOptions.secure, true);
+        assert.strictEqual(cookieOptions.sameSite, 'none');
+        assert.strictEqual(cookieOptions.path, '/api/v1/auth');
+        assert.strictEqual(
+          cookieOptions.maxAge,
+          7 * 24 * 60 * 60 * 1000
+        );
+      } finally {
+        if (originalNodeEnv === undefined) {
+          delete process.env.NODE_ENV;
+        } else {
+          process.env.NODE_ENV = originalNodeEnv;
+        }
+      }
     });
 
     it('register sets httpOnly cookie and never exposes refreshToken in JSON response', async () => {
@@ -263,6 +289,7 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
       assert.strictEqual(cookie.options.path, '/api/v1/auth');
     });
   });
+
 
   /* ==========================================================================
      2. REFRESH TOKEN ROTATION (ATOMIC INVALIDATION & REPLACEMENT)
@@ -500,7 +527,7 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
      6. CSRF PROTECTION MIDDLEWARE (validateAuthCsrf)
      ========================================================================== */
   describe('CSRF Protection on Cookie-based Auth Endpoints', () => {
-    it('blocks cross-site fetch metadata requests (Sec-Fetch-Site: cross-site) with 403', () => {
+    it('allows cross-site fetch metadata requests from an explicitly allowed Origin', () => {
       const req = {
         headers: { 'sec-fetch-site': 'cross-site', origin: 'http://localhost:5173' },
       };
@@ -511,9 +538,8 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
         nextCalled = true;
       });
 
-      assert.strictEqual(nextCalled, false);
-      assert.strictEqual(res.statusCode, 403);
-      assert.match(res.jsonData.message, /Cross-site request blocked by CSRF protection/);
+      assert.strictEqual(nextCalled, true);
+      assert.notStrictEqual(res.statusCode, 403);
     });
 
     it('blocks unauthorized Origin header with 403', () => {
