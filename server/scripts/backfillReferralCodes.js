@@ -84,4 +84,3 @@ if (process.argv[1] && process.argv[1].endsWith('backfillReferralCodes.js')) {
       process.exit(1);
     });
 }
-

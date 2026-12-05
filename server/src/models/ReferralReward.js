@@ -99,4 +99,3 @@ referralRewardSchema.set('toJSON', {
 
 export const ReferralReward = mongoose.model('ReferralReward', referralRewardSchema);
 export default ReferralReward;
-

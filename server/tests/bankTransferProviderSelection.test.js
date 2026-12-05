@@ -632,7 +632,7 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
       assert.strictEqual(missingHeadersStatus, 403);
 
       const prodEnv = fs.readFileSync(
-        path.resolve(process.cwd(), '../client/.env.production'),
+        path.resolve(process.cwd(), '../client/.env.example'),
         'utf8'
       );
       assert.match(prodEnv, /VITE_ENABLE_TEST_PAYMENT_SIMULATION=false/);

@@ -1,64 +1,83 @@
+
 import mongoose from 'mongoose';
 
 /**
- * ============================================================================
- * FINANCIAL DATABASE DURABILITY & WRITE CONCERN SPECIFICATION
- * ============================================================================
- *
- * In a financial ledger system, database operations must distinguish three
- * distinct tiers of consistency and durability:
- *
- * 1. WRITE ACKNOWLEDGMENT (w):
- *    Controls how many MongoDB nodes must acknowledge a write before the client
- *    receives success. In production replica sets, 'majority' write acknowledgment
- *    ensures that mutations cannot be rolled back if the primary steps down.
- *
- * 2. ON-DISK DURABILITY (journal / j):
- *    Ensures that acknowledged operations are written to the WiredTiger write-ahead
- *    journal on disk before acknowledgment. This protects against data loss in the
- *    event of an abrupt host crash, OS kernel panic, or power interruption.
- *
- * 3. MULTI-DOCUMENT TRANSACTION GUARANTEES:
- *    Transactions provide ACID multi-document atomicity and snapshot isolation.
- *    They are ONLY available on replica set or sharded deployments. On standalone
- *    MongoDB instances, multi-document transactions are UNSUPPORTED; such environments
- *    must rely strictly on atomic single-document CAS queries ($inc, $addToSet, $ne)
- *    and compensating forward-reconciliation rather than claiming cross-document atomicity.
- * ============================================================================
+ * Tracks only an in-flight connection attempt.
+ * Resolved and rejected promises are not retained.
  */
+let connectionPromise = null;
 
 /**
- * Derives appropriate durability and driver options based on environment and topology
+ * Derives durability and driver options.
+ *
  * @param {string} [env=process.env.NODE_ENV]
  * @param {Object} [customConfig={}]
- * @returns {Object} Mongoose connection options
+ * @returns {Object}
  */
-export const getDurabilityOptions = (env = process.env.NODE_ENV, customConfig = {}) => {
+export const getDurabilityOptions = (
+  env = process.env.NODE_ENV,
+  customConfig = {}
+) => {
   const isProd = env === 'production';
-  const customW = customConfig.w !== undefined ? customConfig.w : process.env.MONGO_WRITE_CONCERN;
-  const customJ = customConfig.journal !== undefined ? customConfig.journal : process.env.MONGO_JOURNAL;
-  const customTimeout = customConfig.wtimeoutMS !== undefined ? customConfig.wtimeoutMS : parseInt(process.env.MONGO_WTIMEOUT_MS, 10);
+
+  const customW =
+    customConfig.w !== undefined
+      ? customConfig.w
+      : process.env.MONGO_WRITE_CONCERN;
+
+  const customJ =
+    customConfig.journal !== undefined
+      ? customConfig.journal
+      : process.env.MONGO_JOURNAL;
+
+  const customTimeout =
+    customConfig.wtimeoutMS !== undefined
+      ? customConfig.wtimeoutMS
+      : process.env.MONGO_WTIMEOUT_MS;
+
+  const parsedTimeout = Number(customTimeout);
 
   return {
-    // Write acknowledgment: 'majority' in production to guarantee consensus across replica set nodes
-    w: customW !== undefined ? (isNaN(Number(customW)) ? customW : Number(customW)) : (isProd ? 'majority' : 1),
-    // Journaling: ensures write is committed to on-disk journal before acknowledgment
-    journal: customJ !== undefined ? (typeof customJ === 'boolean' ? customJ : customJ === 'true') : true,
-    // Prevent operations from hanging indefinitely if a secondary stalls
-    wtimeoutMS: !isNaN(customTimeout) && customTimeout > 0 ? customTimeout : 10000,
-    // Automatic retry of transient network write errors
+    w:
+      customW !== undefined
+        ? Number.isNaN(Number(customW))
+          ? customW
+          : Number(customW)
+        : isProd
+          ? 'majority'
+          : 1,
+
+    journal:
+      customJ !== undefined
+        ? typeof customJ === 'boolean'
+          ? customJ
+          : customJ === 'true'
+        : true,
+
+    wtimeoutMS:
+      Number.isFinite(parsedTimeout) && parsedTimeout > 0
+        ? parsedTimeout
+        : 10000,
+
     retryWrites: true,
   };
 };
 
 /**
- * Validates that active database topology and configuration satisfy the durability policy
+ * Validates active database topology and durability policy.
+ *
+ * Production allows only replica-set or sharded topologies.
+ *
  * @param {mongoose.Mongoose|string} connOrEnv
  * @param {Object|string} [topologyOrOptions={}]
  * @param {Object} [optionsMaybe={}]
- * @returns {{ isCompliant: boolean, topology: string, effectivePolicy: Object }}
+ * @returns {{isCompliant: boolean, topology: string, effectivePolicy: Object}}
  */
-export const validateDurabilityPolicy = (connOrEnv, topologyOrOptions = {}, optionsMaybe = {}) => {
+export const validateDurabilityPolicy = (
+  connOrEnv,
+  topologyOrOptions = {},
+  optionsMaybe = {}
+) => {
   let env = process.env.NODE_ENV;
   let topology = 'unknown';
   let options = {};
@@ -66,46 +85,60 @@ export const validateDurabilityPolicy = (connOrEnv, topologyOrOptions = {}, opti
 
   if (typeof connOrEnv === 'string') {
     env = connOrEnv;
-    topology = typeof topologyOrOptions === 'string' ? topologyOrOptions : 'unknown';
+
+    topology =
+      typeof topologyOrOptions === 'string'
+        ? topologyOrOptions
+        : 'unknown';
+
     options = optionsMaybe || {};
   } else if (connOrEnv && typeof connOrEnv === 'object') {
     conn = connOrEnv;
-    topology = conn.connection?.client?.topology?.description?.type || 'Unknown';
+
+    topology =
+      conn.connection?.client?.topology?.description?.type || 'Unknown';
+
     options = topologyOrOptions || {};
   }
 
   const isProd = env === 'production';
 
-  // Security & Compliance: Fail closed if production writes are unacknowledged or journal disabled
+  // Enforce acknowledged majority writes and explicit journaling.
   if (isProd) {
-    if (options.w === 0 || options.w === '0' || options.w === false || options.journal === false) {
+    if (
+      options.w !== 'majority' ||
+      options.journal !== true
+    ) {
       throw new Error(
         'FATAL DURABILITY POLICY VIOLATION: Production deployment requires acknowledged majority writes and on-disk journaling.'
       );
     }
-  } else {
-    if (options.w === 0 || options.w === '0') {
-      throw new Error(
-        '[DurabilityPolicy] Unacknowledged writes (w: 0) are strictly forbidden in financial ledger environments'
-      );
-    }
+  } else if (options.w === 0 || options.w === '0') {
+    throw new Error(
+      '[DurabilityPolicy] Unacknowledged writes (w: 0) are strictly forbidden in financial ledger environments'
+    );
   }
 
-  // Fail closed if production is running on standalone topology
-  const isStandalone =
-    topology === 'standalone' ||
-    topology === 'Single' ||
-    topology === 'standalone_instance';
-  if (isProd && isStandalone) {
+  // Fail closed when production topology is unknown or unsupported.
+  const normalizedTopology = String(topology).toLowerCase();
+
+  const isSupportedProductionTopology = [
+    'replicaset',
+    'replicasetwithprimary',
+    'replicasetnoprimary',
+    'sharded',
+  ].includes(normalizedTopology);
+
+  if (isProd && !isSupportedProductionTopology) {
     throw new Error(
       'FATAL TOPOLOGY POLICY VIOLATION: Production deployment requires a replica-set or sharded cluster topology.'
     );
   }
 
-  // Safe structured logging: Never log connection strings or credentials
   if (conn) {
     const host = conn.connection?.host || 'unknown-host';
     const dbName = conn.connection?.name || 'unknown-db';
+
     console.log(
       `[MongoDB] Connected successfully: ${host} | Database: "${dbName}" | Topology: ${topology} | WriteConcern: ${options.w} | Journal: ${options.journal}`
     );
@@ -119,23 +152,83 @@ export const validateDurabilityPolicy = (connOrEnv, topologyOrOptions = {}, opti
 };
 
 /**
- * Connect to MongoDB database instance with verified durability options
+ * Connect to MongoDB with connection reuse and durability validation.
+ *
+ * Mongoose readyState:
+ * 0 = disconnected
+ * 1 = connected
+ * 2 = connecting
+ * 3 = disconnecting
+ *
+ * @returns {Promise<mongoose.Mongoose>}
  */
 export const connectDB = async () => {
-  const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017/treadexmine';
+  const uri =
+    process.env.MONGODB_URI || 'mongodb://localhost:27017/treadexmine';
+
   const options = getDurabilityOptions();
 
-  try {
-    const conn = await mongoose.connect(uri, options);
-    validateDurabilityPolicy(conn, options);
-    return conn;
-  } catch (error) {
-    console.error(`[MongoDB] Connection error: ${error.message}`);
-    throw error;
+  // Reuse an already established connection.
+  if (mongoose.connection.readyState === 1) {
+    try {
+      validateDurabilityPolicy(mongoose, options);
+      return mongoose;
+    } catch (error) {
+      console.error(`[MongoDB] Connection error: ${error.message}`);
+      throw error;
+    }
   }
+
+  // Reuse an existing in-flight connection attempt.
+  if (connectionPromise) {
+    return connectionPromise;
+  }
+
+  let pendingConnection;
+
+  if (mongoose.connection.readyState === 2) {
+    // Wait for a connection initiated outside this module.
+    pendingConnection = Promise.resolve()
+      .then(() => mongoose.connection.asPromise())
+      .then(() => {
+        validateDurabilityPolicy(mongoose, options);
+        return mongoose;
+      });
+  } else if (mongoose.connection.readyState === 3) {
+    throw new Error(
+      '[MongoDB] Connection is currently disconnecting. Retry after disconnection completes.'
+    );
+  } else {
+    // Defer connect invocation so synchronous errors are also caught.
+    pendingConnection = Promise.resolve()
+      .then(() => mongoose.connect(uri, options))
+      .then((conn) => {
+        validateDurabilityPolicy(conn, options);
+        return conn;
+      });
+  }
+
+  // Cache the pending operation to prevent concurrent connections.
+  const currentPromise = pendingConnection
+    .catch((error) => {
+      console.error(`[MongoDB] Connection error: ${error.message}`);
+      throw error;
+    })
+    .finally(() => {
+      // Only clear the promise belonging to this attempt.
+      if (connectionPromise === currentPromise) {
+        connectionPromise = null;
+      }
+    });
+
+  connectionPromise = currentPromise;
+
+  return currentPromise;
 };
 
-// Monitor connection events
+/**
+ * Monitor MongoDB connection events.
+ */
 mongoose.connection.on('disconnected', () => {
   console.warn('[MongoDB] Database connection disconnected');
 });

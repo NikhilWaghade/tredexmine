@@ -1337,10 +1337,10 @@ describe('MAT-17 — Withdrawal Recovery Safety & Financial Ledger Audit Tests (
         if (session) {
           try {
             await session.abortTransaction();
-          } catch (_) {}
+          } catch (_) { }
           try {
             session.endSession();
-          } catch (_) {}
+          } catch (_) { }
         }
         await testConn.close();
       }
@@ -2560,6 +2560,7 @@ describe('MAT-17 — Withdrawal Recovery Safety & Financial Ledger Audit Tests (
   describe('9. MAT-17.5 Database Durability, Quarantine Visibility, and Auditable Manual Resolution', () => {
     it('Task 1: getDurabilityOptions returns strict production durability options (majority + journaled)', () => {
       const prodOpts = getDurabilityOptions('production');
+
       assert.strictEqual(prodOpts.w, 'majority');
       assert.strictEqual(prodOpts.journal, true);
       assert.strictEqual(prodOpts.wtimeoutMS, 10000);
@@ -2568,27 +2569,75 @@ describe('MAT-17 — Withdrawal Recovery Safety & Financial Ledger Audit Tests (
 
     it('Task 1: validateDurabilityPolicy fails closed in production when write concern is unacknowledged (w: 0)', () => {
       assert.throws(
-        () => validateDurabilityPolicy('production', 'replicaSet', { w: 0, journal: false }),
-        /FATAL DURABILITY POLICY VIOLATION: Production deployment requires acknowledged majority writes/
+        () =>
+          validateDurabilityPolicy('production', 'replicaSet', {
+            w: 0,
+            journal: false,
+          }),
+        /FATAL DURABILITY POLICY VIOLATION/
+      );
+    });
+
+    it('Task 1: rejects acknowledged non-majority writes (w: 1) in production', () => {
+      assert.throws(
+        () =>
+          validateDurabilityPolicy('production', 'replicaSet', {
+            w: 1,
+            journal: true,
+          }),
+        /FATAL DURABILITY POLICY VIOLATION/
+      );
+    });
+
+    it('Task 1: rejects production writes when journaling is not explicitly enabled', () => {
+      assert.throws(
+        () =>
+          validateDurabilityPolicy('production', 'replicaSet', {
+            w: 'majority',
+          }),
+        /FATAL DURABILITY POLICY VIOLATION/
       );
     });
 
     it('Task 1: validateDurabilityPolicy fails closed in production when running on standalone topology', () => {
       assert.throws(
-        () => validateDurabilityPolicy('production', 'standalone', { w: 'majority', journal: true }),
+        () =>
+          validateDurabilityPolicy('production', 'standalone', {
+            w: 'majority',
+            journal: true,
+          }),
         /FATAL TOPOLOGY POLICY VIOLATION: Production deployment requires a replica-set or sharded cluster topology/
       );
     });
 
+    it('Task 1: rejects unknown topology in production', () => {
+      assert.throws(
+        () =>
+          validateDurabilityPolicy('production', 'unknown', {
+            w: 'majority',
+            journal: true,
+          }),
+        /FATAL TOPOLOGY POLICY VIOLATION/
+      );
+    });
+
     it('Task 1: validateDurabilityPolicy permits compliant replica set in production', () => {
-      const result = validateDurabilityPolicy('production', 'replicaSet', { w: 'majority', journal: true });
+      const result = validateDurabilityPolicy('production', 'replicaSet', {
+        w: 'majority',
+        journal: true,
+      });
+
       assert.strictEqual(result.isCompliant, true);
       assert.strictEqual(result.effectivePolicy.w, 'majority');
       assert.strictEqual(result.effectivePolicy.journal, true);
     });
 
     it('Task 1: validateDurabilityPolicy allows standalone topology in development/test environments', () => {
-      const devResult = validateDurabilityPolicy('development', 'standalone', { w: 1, journal: true });
+      const devResult = validateDurabilityPolicy('development', 'standalone', {
+        w: 1,
+        journal: true,
+      });
+
       assert.strictEqual(devResult.isCompliant, true);
       assert.strictEqual(devResult.topology, 'standalone');
     });
