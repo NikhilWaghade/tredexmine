@@ -85,4 +85,3 @@ export default {
   validateCode,
   getReferralTiers,
 };
-

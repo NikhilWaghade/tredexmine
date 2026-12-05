@@ -35,5 +35,3 @@ router.use('/referrals', referralRoutes);
 router.use('/admin', adminRoutes);
 
 export default router;
-
-

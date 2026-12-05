@@ -21,4 +21,3 @@ router.get('/me', protect, getMyReferrals);
 router.get('/history', protect, getMyReferralHistory);
 
 export default router;
-
