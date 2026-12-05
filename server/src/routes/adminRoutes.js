@@ -27,4 +27,3 @@ router.get('/payments', getAllPaymentsAdminController);
 router.post('/earnings/process', processDailyEarningsAdminController);
 
 export default router;
-
