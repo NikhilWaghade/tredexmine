@@ -589,7 +589,7 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
       assert.strictEqual(res.statusCode, 200);
     });
 
-    it('allows non-browser programmatic requests without Origin/Referer (e.g. Node tests, curl)', () => {
+    it('blocks requests without Origin or Referer headers', () => {
       const req = {
         headers: {},
       };
@@ -600,7 +600,8 @@ describe('MAT-15 — Refresh Token Rotation, Storage & Revocation Security Tests
         nextCalled = true;
       });
 
-      assert.strictEqual(nextCalled, true);
+      assert.strictEqual(nextCalled, false);
+      assert.strictEqual(res.statusCode, 403);
     });
   });
 });

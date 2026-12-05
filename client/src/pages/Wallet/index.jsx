@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '../../context';
 import { walletService, paymentService } from '../../services';
 import { Container, Button, Card, SectionHeader } from '../../components/common';
@@ -95,8 +95,11 @@ export function WalletPage() {
     enabled: false,
     testMode: false,
     bankDetails: null,
+    unavailableReason: null,
+    unavailableMessage: null,
   });
-  const [depositMethodTab, setDepositMethodTab] = useState('bank_transfer'); // 'bank_transfer' | 'gateway'
+  const [bankConfigError, setBankConfigError] = useState(null);
+  const [depositMethodTab, setDepositMethodTab] = useState('gateway'); // 'bank_transfer' | 'gateway'
 
   // Bank transfer deposit form state
   const [bankDepositAmount, setBankDepositAmount] = useState('1000');
@@ -139,9 +142,41 @@ export function WalletPage() {
   // Cancellation state
   const [cancellingId, setCancellingId] = useState(null);
 
+  // Keep latest context wallet in a ref so wallet:updated does not re-trigger fetches
+  const contextWalletRef = useRef(contextWallet);
+  const isLoadingWalletRef = useRef(false);
+  const hasLoadedOnceRef = useRef(false);
+  const hasInitializedMethodRef = useRef(false);
+  const hasUserSelectedMethodRef = useRef(false);
+
+  useEffect(() => {
+    contextWalletRef.current = contextWallet;
+  }, [contextWallet]);
+
+  const handleSelectDepositMethod = useCallback((method) => {
+    hasUserSelectedMethodRef.current = true;
+    hasInitializedMethodRef.current = true;
+    setDepositMethodTab(method);
+  }, []);
+
+  const handleSelectDepositProvider = useCallback(
+    (provider) => {
+      if (!isDevSimulationAvailable && provider === 'mock') {
+        setDepositProvider('razorpay');
+        return;
+      }
+      setDepositProvider(provider);
+    },
+    [isDevSimulationAvailable]
+  );
+
   // Fetch full wallet overview, gateway status, and histories
   const loadWalletDetails = useCallback(async () => {
-    setLoading(true);
+    if (isLoadingWalletRef.current) return;
+    isLoadingWalletRef.current = true;
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     try {
       const [walletRes, depRes, withRes, txRes, configRes, bankConfigRes] = await Promise.allSettled([
         walletService.getWallet(),
@@ -153,10 +188,19 @@ export function WalletPage() {
       ]);
 
       if (walletRes.status === 'fulfilled' && walletRes.value?.success && walletRes.value.wallet) {
-        setWalletData(walletRes.value.wallet);
-        window.dispatchEvent(new CustomEvent('wallet:updated', { detail: walletRes.value.wallet }));
-      } else if (contextWallet) {
-        setWalletData(contextWallet);
+        const nextWallet = walletRes.value.wallet;
+        setWalletData(nextWallet);
+        const prevWallet = contextWalletRef.current;
+        const walletChanged =
+          !prevWallet ||
+          Number(prevWallet.balance) !== Number(nextWallet.balance) ||
+          Number(prevWallet.lockedBalance) !== Number(nextWallet.lockedBalance) ||
+          Number(prevWallet.totalWithdrawn) !== Number(nextWallet.totalWithdrawn);
+        if (walletChanged) {
+          window.dispatchEvent(new CustomEvent('wallet:updated', { detail: nextWallet }));
+        }
+      } else if (contextWalletRef.current) {
+        setWalletData(contextWalletRef.current);
       }
 
       if (depRes.status === 'fulfilled' && depRes.value?.success) {
@@ -184,23 +228,51 @@ export function WalletPage() {
         const resolvedEnabled = Boolean(bData.bankDepositEnabled ?? bData.enabled);
         const resolvedTestMode = Boolean(bData.isTestMode ?? bData.testMode);
         const resolvedBankDetails = bData.businessBankDetails || bData.bankDetails || null;
+        setBankConfigError(null);
         setBankTransferConfig({
           enabled: resolvedEnabled,
           testMode: resolvedTestMode,
           bankDetails: resolvedBankDetails,
+          unavailableReason: bData.unavailableReason || null,
+          unavailableMessage: bData.unavailableMessage || null,
         });
-        if (resolvedEnabled && resolvedBankDetails) {
-          setDepositMethodTab('bank_transfer');
-        } else {
+        if (!hasInitializedMethodRef.current && !hasUserSelectedMethodRef.current) {
+          hasInitializedMethodRef.current = true;
+          if (resolvedEnabled && resolvedBankDetails) {
+            setDepositMethodTab('bank_transfer');
+          } else {
+            setDepositMethodTab('gateway');
+          }
+        }
+      } else {
+        const errMsg =
+          bankConfigRes.status === 'rejected'
+            ? bankConfigRes.reason?.response?.data?.message ||
+              bankConfigRes.reason?.message ||
+              'Unable to load bank transfer configuration from server.'
+            : bankConfigRes.value?.message ||
+              'Unable to load bank transfer configuration from server.';
+        setBankConfigError(errMsg);
+        setBankTransferConfig({
+          enabled: false,
+          testMode: false,
+          bankDetails: null,
+          unavailableReason: 'CONFIG_FETCH_FAILED',
+          unavailableMessage: errMsg,
+        });
+        if (!hasInitializedMethodRef.current && !hasUserSelectedMethodRef.current) {
+          hasInitializedMethodRef.current = true;
           setDepositMethodTab('gateway');
         }
       }
     } catch (err) {
       console.error('[WalletPage] Error loading wallet details:', err);
     } finally {
+      hasLoadedOnceRef.current = true;
+      isLoadingWalletRef.current = false;
       setLoading(false);
     }
-  }, [contextWallet]);
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -225,6 +297,17 @@ export function WalletPage() {
   const handleBankDepositSubmit = async (e) => {
     e.preventDefault();
     setFeedback(null);
+
+    if (!bankTransferConfig.enabled || !bankTransferConfig.bankDetails) {
+      setFeedback({
+        type: 'error',
+        message:
+          bankConfigError ||
+          bankTransferConfig.unavailableMessage ||
+          'Manual bank transfer deposits are currently disabled or bank account details have not been configured on the server.',
+      });
+      return;
+    }
 
     const amountNum = Number(bankDepositAmount);
     if (!amountNum || isNaN(amountNum) || amountNum < 100 || amountNum > 500000) {
@@ -324,6 +407,8 @@ export function WalletPage() {
       return;
     }
 
+    const effectiveProvider = isDevSimulationAvailable ? depositProvider : 'razorpay';
+
     setDepositSubmitting(true);
     try {
       const idempotencyKey = `dep_intent_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -331,7 +416,7 @@ export function WalletPage() {
       // 1. Create deposit intent
       const intentRes = await walletService.createDepositIntent({
         amount: amountNum,
-        provider: depositProvider,
+        provider: effectiveProvider,
         idempotencyKey,
       });
 
@@ -342,7 +427,7 @@ export function WalletPage() {
       const intentData = intentRes.data;
 
       // 2. In Development / Mock mode, complete server-side verification using secure mock token
-      if (depositProvider === 'mock') {
+      if (effectiveProvider === 'mock' && isDevSimulationAvailable) {
         const verifyRes = await walletService.verifyDeposit({
           depositReference: intentData.depositReference,
           orderId: intentData.orderId,
@@ -361,7 +446,7 @@ export function WalletPage() {
           throw new Error(verifyRes.message || 'Deposit verification failed');
         }
       } else {
-        // Razorpay test mode checkout flow
+        // Razorpay checkout flow
         const keyId = intentData.keyId;
         if (!keyId || keyId.includes('placeholder')) {
           throw new Error(
@@ -379,7 +464,7 @@ export function WalletPage() {
           amount: Math.round(amountNum * 100),
           currency: 'INR',
           name: 'Minetrades',
-          description: `Wallet Deposit (Test Mode) - Ref: ${intentData.depositReference}`,
+          description: `Wallet Deposit${isDevSimulationAvailable ? ' (Test Mode)' : ''} - Ref: ${intentData.depositReference}`,
           order_id: intentData.orderId,
           prefill: {
             name: user?.name || '',
@@ -928,7 +1013,7 @@ export function WalletPage() {
             <div className="flex items-center gap-2 p-1.5 rounded-2xl bg-black/40 border border-white/10">
               <button
                 type="button"
-                onClick={() => setDepositMethodTab('bank_transfer')}
+                onClick={() => handleSelectDepositMethod('bank_transfer')}
                 className={`flex-1 py-2.5 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
                   depositMethodTab === 'bank_transfer'
                     ? 'bg-purple-600 text-white shadow-md shadow-purple-900/40'
@@ -937,14 +1022,22 @@ export function WalletPage() {
               >
                 <span>🏦</span>
                 <span>Bank Transfer (NEFT/RTGS/IMPS/UPI)</span>
-                <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.2 rounded font-semibold">
-                  Manual Verification
+                <span
+                  className={`text-[10px] px-1.5 py-0.2 rounded font-semibold border ${
+                    bankTransferConfig.enabled && bankTransferConfig.bankDetails
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {bankTransferConfig.enabled && bankTransferConfig.bankDetails
+                    ? 'Manual Verification'
+                    : 'Unavailable'}
                 </span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setDepositMethodTab('gateway')}
+                onClick={() => handleSelectDepositMethod('gateway')}
                 className={`flex-1 py-2.5 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
                   depositMethodTab === 'gateway'
                     ? 'bg-purple-600 text-white shadow-md shadow-purple-900/40'
@@ -952,7 +1045,7 @@ export function WalletPage() {
                 }`}
               >
                 <span>⚡</span>
-                <span>{isDevSimulationAvailable ? 'Dev Simulation' : 'Razorpay Gateway'}</span>
+                <span>{isDevSimulationAvailable ? 'Dev Simulation / Razorpay' : 'Razorpay Gateway'}</span>
               </button>
             </div>
 
@@ -1061,7 +1154,9 @@ export function WalletPage() {
                     <span className="text-xl">⚠</span>
                     <div>
                       <span className="font-bold text-white">Bank Transfer Unavailable: </span>
-                      Manual bank transfer deposits are currently disabled or bank account details have not been configured on the server.
+                      {bankConfigError ||
+                        bankTransferConfig.unavailableMessage ||
+                        'Manual bank transfer deposits are currently disabled or bank account details have not been configured on the server.'}
                     </div>
                   </div>
                 )}
@@ -1235,7 +1330,10 @@ export function WalletPage() {
                     <span className="text-xl">⚠</span>
                     <div>
                       <span className="font-bold text-white">Payment Gateway Offline: </span>
-                      Online deposit gateway is currently undergoing scheduled configuration. Please contact support or use Bank Transfer.
+                      Online deposit gateway is currently undergoing scheduled configuration.{' '}
+                      {bankTransferConfig.enabled && bankTransferConfig.bankDetails
+                        ? 'Please contact support or use Bank Transfer.'
+                        : 'Please contact support for assistance.'}
                     </div>
                   </div>
                 )}
@@ -1309,7 +1407,7 @@ export function WalletPage() {
                               name="depositProvider"
                               value="mock"
                               checked={depositProvider === 'mock'}
-                              onChange={() => setDepositProvider('mock')}
+                              onChange={() => handleSelectDepositProvider('mock')}
                               className="accent-[#7A56D6]"
                             />
                             <span className="text-xs font-bold">Dev Simulation</span>
@@ -1332,7 +1430,7 @@ export function WalletPage() {
                               name="depositProvider"
                               value="razorpay"
                               checked={depositProvider === 'razorpay'}
-                              onChange={() => setDepositProvider('razorpay')}
+                              onChange={() => handleSelectDepositProvider('razorpay')}
                               className="accent-[#7A56D6]"
                             />
                             <span className="text-xs font-bold">Razorpay Gateway</span>

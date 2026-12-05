@@ -4,11 +4,22 @@
  * Enforces defense-in-depth:
  * 1. Uses exact Origin/Referer allowlisting; cross-site metadata alone is not rejected.
  * 2. Strictly validates Origin and Referer headers against permitted frontend origins.
- * 3. Permits non-browser programmatic clients (CLI tools, server-to-server, test runner).
+ * 3. Rejects requests when both Origin and Referer headers are missing.
  */
 
 const getAllowedOrigins = () => {
-  const allowed = new Set();
+  const allowed = new Set([
+    'https://minetrades.in',
+    'https://www.minetrades.in',
+  ]);
+
+  if (process.env.STAGING_CLIENT_URL) {
+    try {
+      allowed.add(new URL(process.env.STAGING_CLIENT_URL).origin.toLowerCase());
+    } catch (_) {
+      allowed.add(process.env.STAGING_CLIENT_URL.toLowerCase());
+    }
+  }
 
   if (process.env.CLIENT_URL) {
     try {
@@ -75,8 +86,11 @@ export const validateAuthCsrf = (req, res, next) => {
     return next();
   }
 
-  // 4. Non-browser programmatic requests without Origin/Referer (e.g. Node tests, curl) are permitted
-  next();
+  // Reject requests when neither Origin nor Referer is provided.
+  return res.status(403).json({
+    success: false,
+    message: '[SECURITY ERROR] Origin or Referer header is required',
+  });
 };
 
 export default validateAuthCsrf;
