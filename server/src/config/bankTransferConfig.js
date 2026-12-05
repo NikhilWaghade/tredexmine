@@ -63,6 +63,21 @@ export const getBankTransferConfig = () => {
   const depositActive = bankTransferEnabled && bankDepositFlag && hasValidBankConfiguration;
   const withdrawalActive = bankTransferEnabled && manualWithdrawalFlag;
 
+  let unavailableReason = null;
+  let unavailableMessage = null;
+
+  if (!bankTransferEnabled) {
+    unavailableReason = 'GLOBAL_DISABLED';
+    unavailableMessage = 'Bank transfer deposits are currently disabled on the server.';
+  } else if (!bankDepositFlag) {
+    unavailableReason = 'DEPOSIT_DISABLED';
+    unavailableMessage = 'Manual bank transfer deposits are currently disabled on the server.';
+  } else if (!hasValidBankConfiguration) {
+    unavailableReason = 'MISSING_BANK_DETAILS';
+    unavailableMessage =
+      'Company bank account details have not been configured on the server yet.';
+  }
+
   const businessBankDetails = depositActive
     ? {
         accountHolderName,
@@ -86,6 +101,10 @@ export const getBankTransferConfig = () => {
     bankTransferEnabled,
     bankDepositEnabled: depositActive,
     manualWithdrawalEnabled: withdrawalActive,
+    hasValidBankConfiguration,
+    bankDepositFlag,
+    unavailableReason,
+    unavailableMessage,
     businessBankDetails,
   };
 };
