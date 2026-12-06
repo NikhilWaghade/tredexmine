@@ -316,22 +316,30 @@ export const getTransactionsByUserId = async (userId, options = {}) => {
    ========================================================================== */
 
 /**
- * Create a new deposit intent
- * @param {string|mongoose.Types.ObjectId} userId
- * @param {Object} params
- * @param {number} params.amount
- * @param {string} [params.provider='mock']
- * @param {string} [params.idempotencyKey]
- * @returns {Promise<Object>}
+ * Authoritative deposit amount validator shared across deposit creation paths.
+ * Enforces finite number within [100, 500000] INR and at most 2 decimal places.
  */
-export const createDepositIntent = async (userId, { amount, provider = 'mock', idempotencyKey }) => {
-  // 1. Ensure user has a wallet
-  const wallet = await getWalletByUserId(userId);
+export const validateDepositAmountValue = (amount) => {
+  if (
+    amount === undefined ||
+    amount === null ||
+    typeof amount === 'boolean' ||
+    Array.isArray(amount) ||
+    (typeof amount === 'string' && amount.trim() === '')
+  ) {
+    const error = new Error('Deposit amount must be a valid finite number');
+    error.statusCode = 400;
+    throw error;
+  }
 
-  // 2. Validate amount
   const numAmount = Number(amount);
-  if (!numAmount || !Number.isFinite(numAmount) || numAmount < 1) {
-    const error = new Error('Deposit amount must be a positive number');
+  if (!Number.isFinite(numAmount) || numAmount <= 0) {
+    const error = new Error('Deposit amount must be a positive finite number');
+    error.statusCode = 400;
+    throw error;
+  }
+  if (numAmount < 100 || numAmount > 500000) {
+    const error = new Error('Deposit amount must be between ₹100 and ₹500,000');
     error.statusCode = 400;
     throw error;
   }
@@ -340,25 +348,1117 @@ export const createDepositIntent = async (userId, { amount, provider = 'mock', i
     error.statusCode = 400;
     throw error;
   }
+  return numAmount;
+};
 
-  // 3. Idempotency pre-check
-  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
-  if (trimmedKey) {
-    const existingDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
-    if (existingDeposit) {
+/**
+ * Build uniform client-facing deposit intent payload for both initial creation
+ * and idempotent replay responses.
+ */
+const formatDepositIntentResponse = (
+  deposit,
+  { isIdempotent = false, mockSignature = undefined } = {}
+) => {
+  const resolvedProvider = deposit.provider || 'mock';
+  const resolvedMockSig =
+    mockSignature ||
+    (resolvedProvider === 'mock'
+      ? deposit.metadata?.mockSignature ||
+        generateMockDepositSignature(deposit.depositReference, deposit.orderId)
+      : undefined);
+
+  return {
+    depositReference: deposit.depositReference,
+    orderId: deposit.orderId,
+    amount: deposit.amount,
+    currency: deposit.currency || 'INR',
+    provider: resolvedProvider,
+    status: deposit.status,
+    isTest: Boolean(deposit.isTest),
+    ...(resolvedProvider === 'mock' && resolvedMockSig ? { mockSignature: resolvedMockSig } : {}),
+    keyId:
+      resolvedProvider === 'razorpay' && isRazorpayConfigured() && process.env.RAZORPAY_KEY_ID
+        ? String(process.env.RAZORPAY_KEY_ID).trim()
+        : '',
+    isIdempotent,
+  };
+};
+
+/**
+ * Ensure a gateway paymentId has not already been linked to a different deposit.
+ */
+const assertUniqueDepositPaymentId = async (depositId, paymentId) => {
+  const normalizedPid = paymentId ? String(paymentId).trim() : '';
+  if (!normalizedPid) return;
+
+  const existing = await Deposit.findOne({
+    paymentId: normalizedPid,
+    _id: { $ne: depositId },
+  });
+
+  if (existing && String(existing._id) !== String(depositId)) {
+    const error = new Error(
+      'Duplicate payment ID: this gateway payment has already been linked to another deposit'
+    );
+    error.statusCode = 409;
+    throw error;
+  }
+};
+
+export const GATEWAY_ORDER_TIMEOUT_MS = 10 * 1000;
+export const GATEWAY_LOOKUP_TIMEOUT_MS = 8 * 1000;
+export const RESERVATION_LEASE_MS = 30 * 1000;
+export const RESERVATION_HEARTBEAT_INTERVAL_MS = 8 * 1000;
+const RESERVATION_WAIT_ATTEMPTS = 25;
+const RESERVATION_WAIT_INTERVAL_MS = 60;
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const canUseDepositCas = () =>
+  mongoose.connection?.readyState === 1 ||
+  Deposit.findOneAndUpdate !== mongoose.Model.findOneAndUpdate;
+
+/**
+ * Race a promise against a bounded timeout and always clean up the timer.
+ */
+const runWithTimeout = async (promise, timeoutMs, label = 'Gateway request') => {
+  let timerId = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+          err.code = 'ERR_GATEWAY_TIMEOUT';
+          err.isTimeout = true;
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
+};
+
+/**
+ * Scope bounded HTTP socket timeouts strictly to Razorpay /orders create/lookup calls
+ * without globally altering unrelated SDK endpoints.
+ */
+const ensureRazorpayOrderTimeouts = (razorpay) => {
+  const rq = razorpay?.api?.rq;
+  if (!rq || rq.__minetradesOrderTimeoutAttached || !rq.interceptors?.request?.use) {
+    return;
+  }
+  rq.__minetradesOrderTimeoutAttached = true;
+  rq.interceptors.request.use((config) => {
+    if (config && typeof config.url === 'string') {
+      const method = String(config.method || 'get').toLowerCase();
+      if (method === 'post' && /\/orders\/?$/.test(config.url) && !config.timeout) {
+        config.timeout = GATEWAY_ORDER_TIMEOUT_MS;
+      } else if (method === 'get' && /\/orders(\?|$)/.test(config.url) && !config.timeout) {
+        config.timeout = GATEWAY_LOOKUP_TIMEOUT_MS;
+      }
+    }
+    return config;
+  });
+};
+
+/**
+ * Classify whether a gateway failure might have left an order created on Razorpay.
+ * Explicit HTTP 4xx API validation errors are definitive rejections; timeouts, network errors,
+ * HTTP 5xx, and razorpay-node normalizeError() TypeErrors on missing responses are ambiguous.
+ */
+const isAmbiguousGatewayError = (err) => {
+  if (!err) return true;
+  if (err.isTimeout || err.code === 'ERR_GATEWAY_TIMEOUT') return true;
+  if (
+    ['ECONNABORTED', 'ETIMEDOUT', 'ESOCKETTIMEDOUT', 'ECONNRESET', 'EPIPE', 'ENOTFOUND'].includes(
+      err.code
+    )
+  ) {
+    return true;
+  }
+  if (
+    typeof err.message === 'string' &&
+    /timeout|timed out|aborted|socket hang up|econnreset|etimedout/i.test(err.message)
+  ) {
+    return true;
+  }
+  if (err instanceof TypeError && /reading 'status'|undefined/i.test(err.message)) {
+    return true;
+  }
+  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Validate ownership, amount, and provider consistency on idempotent deposit replay paths.
+ */
+const assertIdempotentReplayMatch = (existingDeposit, userId, numAmount, selectedProvider) => {
+  if (existingDeposit.user && String(existingDeposit.user) !== String(userId)) {
+    const error = new Error('Forbidden: Deposit record does not belong to the authenticated user');
+    error.statusCode = 403;
+    throw error;
+  }
+  if (
+    Math.abs(Number(existingDeposit.amount) - numAmount) > 1e-6 ||
+    (existingDeposit.provider && existingDeposit.provider !== selectedProvider)
+  ) {
+    const error = new Error(
+      'Idempotency key cannot be reused with different deposit amount or provider'
+    );
+    error.statusCode = 409;
+    throw error;
+  }
+};
+
+const getEffectiveReservationToken = (doc) =>
+  doc?.reservationToken ?? doc?.metadata?.reservationToken ?? null;
+
+const getEffectiveLeaseExpiryMs = (doc) => {
+  const raw = doc?.leaseExpiresAt || doc?.metadata?.leaseExpiresAt;
+  if (raw) {
+    const parsed = new Date(raw).getTime();
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const fallbackStart = new Date(
+    doc?.metadata?.reservationStartedAt || doc?.createdAt || Date.now()
+  ).getTime();
+  return fallbackStart + RESERVATION_LEASE_MS;
+};
+
+/**
+ * Atomically renew reservation lease while awaiting Razorpay, strictly gated by reservationToken.
+ */
+export const renewDepositReservationLease = async (reservationId, userId, reservationToken) => {
+  if (!reservationToken) return false;
+  const nextExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
+
+  if (canUseDepositCas()) {
+    const renewed = await Deposit.findOneAndUpdate(
+      {
+        _id: reservationId,
+        user: userId,
+        status: { $in: ['pending'] },
+        reservationToken,
+      },
+      {
+        $set: {
+          leaseExpiresAt: nextExpiry,
+        },
+      },
+      { new: true }
+    );
+    return Boolean(renewed);
+  }
+
+  return true;
+};
+
+/**
+ * Fenced transition of a reservation into failed (definitive gateway rejection),
+ * ambiguous_timeout (preserved pending for deterministic receipt recovery), or
+ * ON_HOLD (quarantined for manual reconciliation). Never touches newer owners' tokens.
+ */
+export const transitionDepositReservationFenced = async (
+  reservation,
+  userId,
+  reservationToken,
+  {
+    status,
+    intentReservationState,
+    failureReason = '',
+    quarantineReason = '',
+    extraMetadata = {},
+  }
+) => {
+  const safeExtraMetadata =
+    extraMetadata && typeof extraMetadata === 'object' ? extraMetadata : {};
+
+  const nextMeta = {
+    ...reservation.metadata,
+    intentReservationState,
+    ...(status === 'failed' ? { gatewayFailedAt: new Date() } : {}),
+    ...(status === 'ON_HOLD'
+      ? {
+          reconciliationRequiresManualReview: true,
+          quarantineReason,
+          quarantinedAt: new Date(),
+        }
+      : {}),
+    ...safeExtraMetadata,
+    reservationToken: null,
+    leaseExpiresAt: null,
+  };
+
+  if (canUseDepositCas()) {
+    const updated = await Deposit.findOneAndUpdate(
+      {
+        _id: reservation._id,
+        user: userId,
+        status: { $in: ['pending'] },
+        reservationToken,
+      },
+      {
+        $set: {
+          status,
+          failureReason,
+          reservationToken: null,
+          leaseExpiresAt: null,
+          metadata: nextMeta,
+        },
+      },
+      { new: true }
+    );
+
+    if (updated && status === 'ON_HOLD') {
+      try {
+        await dispatchQuarantineAlert({
+          withdrawal: {
+            _id: updated._id,
+            withdrawalReference: updated.depositReference,
+            amount: updated.amount,
+            currency: updated.currency || 'INR',
+            status: updated.status,
+            user: updated.user,
+            metadata: updated.metadata,
+          },
+          reason: failureReason || quarantineReason || 'Deposit order recovery requires manual reconciliation',
+        });
+      } catch (_) {}
+    }
+    return updated;
+  }
+
+  if (reservation.reservationToken !== reservationToken || reservation.status !== 'pending') {
+    return null;
+  }
+  reservation.status = status;
+  reservation.failureReason = failureReason;
+  reservation.reservationToken = null;
+  reservation.leaseExpiresAt = null;
+  reservation.metadata = nextMeta;
+  if (typeof reservation.save === 'function') {
+    await reservation.save();
+  }
+  return reservation;
+};
+
+/**
+ * Compatibility helper enforcing reservationToken fencing for gateway failure transitions.
+ */
+const markIntentReservationGatewayFailed = async (reservation, userId, reservationToken, message) =>
+  transitionDepositReservationFenced(reservation, userId, reservationToken, {
+    status: 'failed',
+    intentReservationState: 'gateway_failed',
+    failureReason: message,
+  });
+
+/**
+ * Finalize a deposit reservation strictly under the active reservationToken.
+ * Clears token/lease upon transition to 'created'.
+ * If ownership was lost concurrently, reloads the authoritative Deposit instead of returning an orphan orderId.
+ */
+const finalizeDepositReservationFenced = async (
+  reservation,
+  userId,
+  reservationToken,
+  { orderId, mockSignature = undefined, extraMetadata = {} }
+) => {
+  const readyMeta = {
+    ...reservation.metadata,
+    intentReservationState: 'ready',
+    reservationToken: null,
+    leaseExpiresAt: null,
+    ...(mockSignature ? { mockSignature } : {}),
+    ...extraMetadata,
+  };
+
+  let finalizedDeposit = null;
+  if (canUseDepositCas()) {
+    finalizedDeposit = await Deposit.findOneAndUpdate(
+      {
+        _id: reservation._id,
+        user: userId,
+        status: { $in: ['pending'] },
+        reservationToken,
+      },
+      {
+        $set: {
+          status: 'created',
+          orderId,
+          failureReason: '',
+          reservationToken: null,
+          leaseExpiresAt: null,
+          metadata: readyMeta,
+        },
+      },
+      { new: true }
+    );
+  } else if (reservation.status === 'pending' && reservation.reservationToken === reservationToken) {
+    reservation.status = 'created';
+    reservation.orderId = orderId;
+    reservation.failureReason = '';
+    reservation.reservationToken = null;
+    reservation.leaseExpiresAt = null;
+    reservation.metadata = readyMeta;
+    if (typeof reservation.save === 'function') {
+      await reservation.save();
+    }
+    finalizedDeposit = reservation;
+  }
+
+  if (finalizedDeposit) {
+    return formatDepositIntentResponse(finalizedDeposit, {
+      isIdempotent: false,
+      mockSignature,
+    });
+  }
+
+  // Ownership was lost (or already finalized/held by another owner): reload authoritative DB record
+  const authoritative = await Deposit.findById(reservation._id);
+  if (authoritative && authoritative.orderId) {
+    return formatDepositIntentResponse(authoritative, { isIdempotent: true });
+  }
+
+  if (
+    authoritative &&
+    (authoritative.status === 'ON_HOLD' ||
+      authoritative.metadata?.reconciliationRequiresManualReview === true)
+  ) {
+    const holdErr = new Error(
+      'Deposit reservation is held for manual administrative reconciliation'
+    );
+    holdErr.statusCode = 409;
+    throw holdErr;
+  }
+
+  const lostErr = new Error(
+    'Deposit reservation ownership changed concurrently; please retry safely'
+  );
+  lostErr.statusCode = 409;
+  throw lostErr;
+};
+
+/**
+ * Deterministically query Razorpay orders by receipt (depositReference) and strictly verify:
+ * - valid collection response & non-truncated pagination
+ * - exact receipt match
+ * - single order match (quarantine if >1)
+ * - exact amount (in paise) and currency match (reject/hold on mismatch)
+ */
+const lookupRazorpayOrderByReceipt = async (
+  razorpay,
+  reservation,
+  { expectedAmountPaise, expectedCurrency = 'INR' }
+) => {
+  if (typeof razorpay?.orders?.all !== 'function') {
+    return {
+      outcome: 'lookup_failed',
+      reason: 'Razorpay orders lookup method is unavailable',
+    };
+  }
+
+  let listRes;
+  try {
+    ensureRazorpayOrderTimeouts(razorpay);
+    listRes = await runWithTimeout(
+      razorpay.orders.all({ receipt: reservation.depositReference, count: 100 }),
+      GATEWAY_LOOKUP_TIMEOUT_MS,
+      'Razorpay receipt order lookup'
+    );
+  } catch (lookupErr) {
+    return {
+      outcome: 'lookup_failed',
+      reason: lookupErr?.message || 'Receipt lookup failed',
+    };
+  }
+
+  if (!listRes || !Array.isArray(listRes.items)) {
+    return {
+      outcome: 'inconclusive',
+      reason: 'Malformed collection payload returned by Razorpay orders lookup',
+    };
+  }
+
+  if (
+    listRes.items.length >= 100 ||
+    (typeof listRes.count === 'number' && listRes.count > listRes.items.length)
+  ) {
+    return {
+      outcome: 'inconclusive',
+      reason: 'Razorpay receipt lookup returned paginated/truncated order results',
+    };
+  }
+
+  const matchingOrders = listRes.items.filter(
+    (item) => item && String(item.receipt || '').trim() === reservation.depositReference
+  );
+
+  if (matchingOrders.length === 0) {
+    return { outcome: 'not_found' };
+  }
+
+  if (matchingOrders.length > 1) {
+    return {
+      outcome: 'multiple_found',
+      orders: matchingOrders,
+      reason: `Multiple Razorpay orders (${matchingOrders.length}) found for receipt ${reservation.depositReference}`,
+    };
+  }
+
+  const order = matchingOrders[0];
+  const orderAmount = Number(order.amount);
+  const orderCurrency = String(order.currency || '').toUpperCase();
+  const normalizedExpectedCurrency = String(expectedCurrency || 'INR').toUpperCase();
+
+  if (
+    !order.id ||
+    typeof order.id !== 'string' ||
+    !Number.isFinite(orderAmount) ||
+    orderAmount !== expectedAmountPaise ||
+    orderCurrency !== normalizedExpectedCurrency
+  ) {
+    return {
+      outcome: 'mismatch',
+      order,
+      reason: `Razorpay order parameter mismatch for receipt ${reservation.depositReference}: expected ${expectedAmountPaise} ${normalizedExpectedCurrency}, received ${order.amount} ${order.currency}`,
+    };
+  }
+
+  return { outcome: 'matched', order };
+};
+
+/**
+ * Execute fenced receipt-based recovery for an ambiguous/timed-out or stale-reclaimed reservation.
+ * Never creates a duplicate Razorpay order on 0 matches, multiple matches, mismatch, or lookup failure.
+ */
+const recoverAmbiguousReservationByReceipt = async ({
+  razorpay,
+  reservation,
+  userId,
+  reservationToken,
+  numAmount,
+  diagnosticMessage = '',
+}) => {
+  const expectedAmountPaise = Math.round(numAmount * 100);
+  const expectedCurrency = reservation.currency || 'INR';
+
+  const lookup = await lookupRazorpayOrderByReceipt(razorpay, reservation, {
+    expectedAmountPaise,
+    expectedCurrency,
+  });
+
+  if (lookup.outcome === 'matched') {
+    return finalizeDepositReservationFenced(reservation, userId, reservationToken, {
+      orderId: lookup.order.id,
+      extraMetadata: {
+        recoveredViaReceiptLookup: true,
+        recoveredAt: new Date(),
+      },
+    });
+  }
+
+  if (lookup.outcome === 'multiple_found') {
+    await transitionDepositReservationFenced(reservation, userId, reservationToken, {
+      status: 'ON_HOLD',
+      intentReservationState: 'manual_review',
+      failureReason: lookup.reason,
+      quarantineReason: 'MULTIPLE_RAZORPAY_ORDERS_FOR_RECEIPT',
+      extraMetadata: {
+        candidateOrderIds: lookup.orders.map((o) => o.id),
+      },
+    });
+    const err = new Error(
+      'Multiple gateway orders detected for this deposit reference; held for manual reconciliation'
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  if (lookup.outcome === 'mismatch') {
+    await transitionDepositReservationFenced(reservation, userId, reservationToken, {
+      status: 'ON_HOLD',
+      intentReservationState: 'manual_review',
+      failureReason: lookup.reason,
+      quarantineReason: 'RAZORPAY_ORDER_PARAMETER_MISMATCH',
+      extraMetadata: {
+        mismatchedOrderId: lookup.order?.id,
+        mismatchedAmount: lookup.order?.amount,
+        mismatchedCurrency: lookup.order?.currency,
+      },
+    });
+    const err = new Error(
+      'Gateway order amount or currency mismatch detected during receipt recovery; held for manual reconciliation'
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  // outcome === 'not_found' | 'inconclusive' | 'lookup_failed':
+  // Preserve pending ambiguous state without creating an unsafe duplicate external order.
+  const preservedMessage =
+    diagnosticMessage ||
+    lookup.reason ||
+    'Gateway order creation timed out and could not be confirmed; safe retry required';
+  await transitionDepositReservationFenced(reservation, userId, reservationToken, {
+    status: 'pending',
+    intentReservationState: 'ambiguous_timeout',
+    failureReason: preservedMessage,
+    extraMetadata: {
+      lastLookupOutcome: lookup.outcome,
+      lastLookupAt: new Date(),
+    },
+  });
+
+  const retryErr = new Error(
+    lookup.outcome === 'not_found'
+      ? 'Payment gateway timed out and no order could be confirmed yet. Please retry safely with the same request or start a new deposit.'
+      : `Payment gateway order status could not be confirmed (${lookup.outcome}). Please retry safely.`
+  );
+  retryErr.statusCode = lookup.outcome === 'not_found' ? 504 : 503;
+  throw retryErr;
+};
+
+/**
+ * Resolve an already-existing idempotent deposit record:
+ * - Returns replay response when orderId is already finalized.
+ * - Rejects held/quarantined reservations cleanly (409).
+ * - Atomically reclaims definitive gateway_failed (creates new attempt) or expired/ambiguous
+ *   pending reservations (enforces receipt recovery first, never blind duplicate create).
+ * - Otherwise waits bounded time for active reservation owner to finalize.
+ */
+const resolveExistingOrReclaimReservation = async (
+  existingDeposit,
+  { userId, numAmount, selectedProvider, newReservationToken }
+) => {
+  assertIdempotentReplayMatch(existingDeposit, userId, numAmount, selectedProvider);
+
+  // Ready / terminal record with external orderId: safe deterministic replay
+  if (existingDeposit.orderId) {
+    return {
+      replayResponse: formatDepositIntentResponse(existingDeposit, { isIdempotent: true }),
+      claimedReservation: null,
+      requiresReceiptRecoveryOnly: false,
+    };
+  }
+
+  // Held for manual reconciliation: block retries/duplicates strictly
+  if (
+    existingDeposit.status === 'ON_HOLD' ||
+    existingDeposit.metadata?.reconciliationRequiresManualReview === true
+  ) {
+    const holdErr = new Error(
+      'This deposit reservation is held for manual administrative reconciliation'
+    );
+    holdErr.statusCode = 409;
+    throw holdErr;
+  }
+
+  // Previous definitive gateway rejection (explicit non-ambiguous API failure): reclaim for clean retry
+  if (
+    existingDeposit.status === 'failed' &&
+    existingDeposit.metadata?.intentReservationState === 'gateway_failed'
+  ) {
+    const nextLeaseExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
+    const reclaimedMeta = {
+      ...existingDeposit.metadata,
+      intentReservationState: 'reserving',
+      reservationToken: newReservationToken,
+      leaseExpiresAt: nextLeaseExpiry,
+      reservationStartedAt: new Date(),
+    };
+    let reclaimed = null;
+    if (canUseDepositCas()) {
+      reclaimed = await Deposit.findOneAndUpdate(
+        {
+          _id: existingDeposit._id,
+          user: userId,
+          status: { $in: ['failed'] },
+          reservationToken: null,
+        },
+        {
+          $set: {
+            status: 'pending',
+            failureReason: '',
+            reservationToken: newReservationToken,
+            leaseExpiresAt: nextLeaseExpiry,
+            metadata: reclaimedMeta,
+          },
+        },
+        { new: true }
+      );
+    } else {
+      existingDeposit.status = 'pending';
+      existingDeposit.failureReason = '';
+      existingDeposit.reservationToken = newReservationToken;
+      existingDeposit.leaseExpiresAt = nextLeaseExpiry;
+      existingDeposit.metadata = reclaimedMeta;
+      if (typeof existingDeposit.save === 'function') {
+        await existingDeposit.save();
+      }
+      reclaimed = existingDeposit;
+    }
+
+    if (reclaimed) {
       return {
-        deposit: existingDeposit,
-        isIdempotent: true,
+        replayResponse: null,
+        claimedReservation: reclaimed,
+        requiresReceiptRecoveryOnly: false,
+      };
+    }
+
+    const refreshed =
+      (await Deposit.findById(existingDeposit._id)) ||
+      (await Deposit.findOne({ user: userId, idempotencyKey: existingDeposit.idempotencyKey }));
+    if (refreshed) {
+      existingDeposit = refreshed;
+      assertIdempotentReplayMatch(existingDeposit, userId, numAmount, selectedProvider);
+      if (existingDeposit.orderId) {
+        return {
+          replayResponse: formatDepositIntentResponse(existingDeposit, { isIdempotent: true }),
+          claimedReservation: null,
+          requiresReceiptRecoveryOnly: false,
+        };
+      }
+    }
+  }
+
+  // Ambiguous timeout state (token released, pending confirmation via receipt lookup)
+  if (
+    existingDeposit.status === 'pending' &&
+    existingDeposit.metadata?.intentReservationState === 'ambiguous_timeout' &&
+    !getEffectiveReservationToken(existingDeposit) &&
+    canUseDepositCas()
+  ) {
+    const nextLeaseExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
+    const reclaimedAmbiguous = await Deposit.findOneAndUpdate(
+      {
+        _id: existingDeposit._id,
+        user: userId,
+        status: { $in: ['pending'] },
+        reservationToken: null,
+      },
+      {
+        $set: {
+          status: 'pending',
+          reservationToken: newReservationToken,
+          leaseExpiresAt: nextLeaseExpiry,
+          metadata: {
+            ...existingDeposit.metadata,
+            intentReservationState: 'reserving',
+            reservationToken: newReservationToken,
+            leaseExpiresAt: nextLeaseExpiry,
+            reservationStartedAt: new Date(),
+          },
+        },
+      },
+      { new: true }
+    );
+    if (reclaimedAmbiguous && !reclaimedAmbiguous.orderId) {
+      return {
+        replayResponse: null,
+        claimedReservation: reclaimedAmbiguous,
+        requiresReceiptRecoveryOnly: true,
       };
     }
   }
 
+  // Active in-flight reservation: fenced stale lease reclaim only if leaseExpiresAt <= now
+  const prevToken = getEffectiveReservationToken(existingDeposit);
+  const leaseExpiryMs = getEffectiveLeaseExpiryMs(existingDeposit);
+  const nowDate = new Date();
+
+  if (
+    existingDeposit.status === 'pending' &&
+    prevToken &&
+    leaseExpiryMs <= nowDate.getTime() &&
+    canUseDepositCas()
+  ) {
+    const nextLeaseExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
+    const staleReclaimMeta = {
+      ...existingDeposit.metadata,
+      intentReservationState: 'reserving',
+      reservationToken: newReservationToken,
+      leaseExpiresAt: nextLeaseExpiry,
+      reservationStartedAt: nowDate,
+      reclaimedFromToken: prevToken,
+      reclaimedAt: nowDate,
+    };
+    const reclaimedStale = await Deposit.findOneAndUpdate(
+      {
+        _id: existingDeposit._id,
+        user: userId,
+        status: { $in: ['pending'] },
+        reservationToken: prevToken,
+        leaseExpiresAt: { $lte: nowDate },
+      },
+      {
+        $set: {
+          status: 'pending',
+          reservationToken: newReservationToken,
+          leaseExpiresAt: nextLeaseExpiry,
+          metadata: staleReclaimMeta,
+        },
+      },
+      { new: true }
+    );
+    if (reclaimedStale && !reclaimedStale.orderId) {
+      return {
+        replayResponse: null,
+        claimedReservation: reclaimedStale,
+        requiresReceiptRecoveryOnly: true,
+      };
+    }
+  }
+
+  for (let attempt = 0; attempt < RESERVATION_WAIT_ATTEMPTS; attempt += 1) {
+    await sleepMs(RESERVATION_WAIT_INTERVAL_MS);
+    const latest =
+      (existingDeposit._id && (await Deposit.findById(existingDeposit._id))) ||
+      (await Deposit.findOne({ user: userId, idempotencyKey: existingDeposit.idempotencyKey }));
+
+    if (!latest) break;
+    assertIdempotentReplayMatch(latest, userId, numAmount, selectedProvider);
+
+    if (latest.orderId) {
+      return {
+        replayResponse: formatDepositIntentResponse(latest, { isIdempotent: true }),
+        claimedReservation: null,
+        requiresReceiptRecoveryOnly: false,
+      };
+    }
+
+    if (
+      latest.status === 'ON_HOLD' ||
+      latest.metadata?.reconciliationRequiresManualReview === true
+    ) {
+      const holdErr = new Error(
+        'This deposit reservation is held for manual administrative reconciliation'
+      );
+      holdErr.statusCode = 409;
+      throw holdErr;
+    }
+
+    if (
+      latest.status === 'failed' &&
+      latest.metadata?.intentReservationState === 'gateway_failed'
+    ) {
+      const error = new Error(
+        latest.failureReason || 'Payment gateway order creation failed; please retry'
+      );
+      error.statusCode = 502;
+      throw error;
+    }
+
+    if (
+      latest.status === 'pending' &&
+      latest.metadata?.intentReservationState === 'ambiguous_timeout'
+    ) {
+      const error = new Error(
+        latest.failureReason || 'Payment gateway timed out; order confirmation pending retry'
+      );
+      error.statusCode = 504;
+      throw error;
+    }
+  }
+
+  const conflictErr = new Error(
+    'A deposit request with this idempotency key is currently being processed. Please retry shortly.'
+  );
+  conflictErr.statusCode = 409;
+  throw conflictErr;
+};
+
+/**
+ * Create a new deposit intent
+ * Uses DB-backed fenced reservation leases on (user, idempotencyKey), bounded Razorpay
+ * HTTP timeouts, and deterministic receipt-based recovery for ambiguous outcomes.
+ *
+ * @param {string|mongoose.Types.ObjectId} userId
+ * @param {Object} params
+ * @param {number} params.amount
+ * @param {string} [params.provider='mock']
+ * @param {string} [params.idempotencyKey]
+ * @returns {Promise<Object>}
+ */
+/**
+ * Reload the authoritative Deposit document after a failed fenced CAS operation and
+ * resolve safely without retrying the stale token or issuing an unfenced update.
+ */
+const resolveLostReservationCasConflict = async (depositId, userId) => {
+  const latest = await Deposit.findById(depositId);
+  if (!latest) {
+    const missingErr = new Error('Deposit reservation no longer exists; please retry safely');
+    missingErr.statusCode = 409;
+    throw missingErr;
+  }
+
+  if (latest.user && String(latest.user) !== String(userId)) {
+    const forbiddenErr = new Error(
+      'Forbidden: Deposit record does not belong to the authenticated user'
+    );
+    forbiddenErr.statusCode = 403;
+    throw forbiddenErr;
+  }
+
+  if (latest.orderId) {
+    return formatDepositIntentResponse(latest, { isIdempotent: true });
+  }
+
+  if (
+    latest.status === 'ON_HOLD' ||
+    latest.metadata?.reconciliationRequiresManualReview === true
+  ) {
+    const holdErr = new Error(
+      'Deposit reservation is held for manual administrative reconciliation'
+    );
+    holdErr.statusCode = 409;
+    throw holdErr;
+  }
+
+  const conflictErr = new Error(
+    'Deposit reservation ownership changed concurrently; please retry safely'
+  );
+  conflictErr.statusCode = 409;
+  throw conflictErr;
+};
+
+/**
+ * Safely reconcile an active reservation when its lease was lost or heartbeat
+ * ownership became uncertain while awaiting Razorpay.
+ * Never finalizes with the old token and never creates another external Razorpay order.
+ */
+const handleLostOrUncertainOwnership = async ({
+  razorpay,
+  reservation,
+  userId,
+  previousToken,
+  numAmount,
+  selectedProvider,
+  leaseLost,
+  leaseOwnershipUncertain,
+}) => {
+  const authoritative = await Deposit.findById(reservation._id);
+  if (!authoritative) {
+    const err = new Error('Deposit reservation no longer exists; please retry safely');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  if (authoritative.user && String(authoritative.user) !== String(userId)) {
+    const err = new Error('Forbidden: Deposit record does not belong to the authenticated user');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  // If another owner already persisted an orderId, return only that authoritative order
+  if (authoritative.orderId) {
+    return formatDepositIntentResponse(authoritative, { isIdempotent: true });
+  }
+
+  if (
+    authoritative.status === 'ON_HOLD' ||
+    authoritative.metadata?.reconciliationRequiresManualReview === true
+  ) {
+    const holdErr = new Error(
+      'Deposit reservation is held for manual administrative reconciliation'
+    );
+    holdErr.statusCode = 409;
+    throw holdErr;
+  }
+
+  const currentDbToken = getEffectiveReservationToken(authoritative);
+  if (
+    leaseLost ||
+    (authoritative.status === 'pending' && currentDbToken && currentDbToken !== previousToken)
+  ) {
+    const conflictErr = new Error(
+      'Deposit reservation ownership changed concurrently; please retry safely'
+    );
+    conflictErr.statusCode = 409;
+    throw conflictErr;
+  }
+
+  if (selectedProvider !== 'razorpay') {
+    const err = new Error(
+      'Deposit reservation ownership became uncertain; please retry safely'
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  // Perform deterministic receipt lookup without creating a second Razorpay order
+  const expectedAmountPaise = Math.round(numAmount * 100);
+  const expectedCurrency = authoritative.currency || 'INR';
+  const lookup = await lookupRazorpayOrderByReceipt(razorpay, authoritative, {
+    expectedAmountPaise,
+    expectedCurrency,
+  });
+
+  if (lookup.outcome === 'matched') {
+    if (
+      !canUseDepositCas() ||
+      authoritative.status !== 'pending' ||
+      currentDbToken !== previousToken
+    ) {
+      const conflictErr = new Error(
+        'Deposit reservation ownership could not be re-established; please retry safely'
+      );
+      conflictErr.statusCode = 409;
+      throw conflictErr;
+    }
+
+    // Rotate away from the old uncertain token via CAS before finalizing
+    const recoveryToken = crypto.randomBytes(12).toString('hex');
+    const recoveryLeaseExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
+    const rotated = await Deposit.findOneAndUpdate(
+      {
+        _id: authoritative._id,
+        user: userId,
+        status: { $in: ['pending'] },
+        reservationToken: previousToken,
+      },
+      {
+        $set: {
+          status: 'pending',
+          reservationToken: recoveryToken,
+          leaseExpiresAt: recoveryLeaseExpiry,
+          metadata: {
+            ...authoritative.metadata,
+            reservationToken: recoveryToken,
+            leaseExpiresAt: recoveryLeaseExpiry,
+            recoveredFromUncertainHeartbeat: Boolean(leaseOwnershipUncertain),
+          },
+        },
+      },
+      { new: true }
+    );
+
+    if (!rotated) {
+      return resolveLostReservationCasConflict(authoritative._id, userId);
+    }
+
+    return finalizeDepositReservationFenced(rotated, userId, recoveryToken, {
+      orderId: lookup.order.id,
+      extraMetadata: {
+        recoveredViaReceiptLookup: true,
+        recoveredFromUncertainOwnership: true,
+        recoveredAt: new Date(),
+      },
+    });
+  }
+
+  if (lookup.outcome === 'multiple_found' || lookup.outcome === 'mismatch') {
+    if (
+      !canUseDepositCas() ||
+      authoritative.status !== 'pending' ||
+      currentDbToken !== previousToken
+    ) {
+      return resolveLostReservationCasConflict(authoritative._id, userId);
+    }
+
+    const quarantineTransitioned = await transitionDepositReservationFenced(
+      authoritative,
+      userId,
+      previousToken,
+      {
+        status: 'ON_HOLD',
+        intentReservationState: 'manual_review',
+        failureReason: lookup.reason,
+        quarantineReason:
+          lookup.outcome === 'multiple_found'
+            ? 'MULTIPLE_RAZORPAY_ORDERS_FOR_RECEIPT'
+            : 'RAZORPAY_ORDER_PARAMETER_MISMATCH',
+        extraMetadata:
+          lookup.outcome === 'multiple_found'
+            ? { candidateOrderIds: lookup.orders.map((o) => o.id) }
+            : {
+                mismatchedOrderId: lookup.order?.id,
+                mismatchedAmount: lookup.order?.amount,
+                mismatchedCurrency: lookup.order?.currency,
+              },
+      }
+    );
+
+    if (!quarantineTransitioned) {
+      return resolveLostReservationCasConflict(authoritative._id, userId);
+    }
+
+    const err = new Error(
+      'Gateway order verification anomaly detected after uncertain reservation ownership; held for manual reconciliation'
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  if (
+    !canUseDepositCas() ||
+    authoritative.status !== 'pending' ||
+    currentDbToken !== previousToken
+  ) {
+    return resolveLostReservationCasConflict(authoritative._id, userId);
+  }
+
+  const ambiguousTransitioned = await transitionDepositReservationFenced(
+    authoritative,
+    userId,
+    previousToken,
+    {
+      status: 'pending',
+      intentReservationState: 'ambiguous_timeout',
+      failureReason:
+        lookup.reason ||
+        'Reservation ownership became uncertain and receipt lookup could not confirm an order',
+      extraMetadata: {
+        lastLookupOutcome: lookup.outcome,
+        lastLookupAt: new Date(),
+      },
+    }
+  );
+
+  if (!ambiguousTransitioned) {
+    return resolveLostReservationCasConflict(authoritative._id, userId);
+  }
+
+  const uncertainErr = new Error(
+    'Deposit reservation ownership became uncertain and could not be confirmed; please retry safely'
+  );
+  uncertainErr.statusCode = lookup.outcome === 'lookup_failed' ? 503 : 409;
+  throw uncertainErr;
+};
+
+export const createDepositIntent = async (
+  userId,
+  { amount, provider = 'mock', idempotencyKey },
+  internalOptions = {}
+) => {
+  // 1. Validate amount and provider authoritatively before touching gateway or DB
+  const numAmount = validateDepositAmountValue(amount);
   const selectedProvider = String(provider || 'mock').toLowerCase();
 
-  // 4. Provider-specific gating
-  let orderId = '';
-  let mockSignature = '';
+  if (!['razorpay', 'mock'].includes(selectedProvider)) {
+    const error = new Error('Unsupported deposit provider');
+    error.statusCode = 400;
+    throw error;
+  }
 
+  if (selectedProvider === 'mock' && process.env.NODE_ENV === 'production') {
+    const error = new Error('Mock deposit provider is blocked in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  // 2. Ensure user has a wallet
+  const wallet = await getWalletByUserId(userId);
+
+  // 3. Check gateway availability before claiming any reservation
+  let razorpay = null;
   if (selectedProvider === 'razorpay') {
     if (!isRazorpayConfigured()) {
       const error = new Error('Payment gateway is currently unconfigured or disabled');
@@ -366,90 +1466,272 @@ export const createDepositIntent = async (userId, { amount, provider = 'mock', i
       throw error;
     }
 
-    const razorpay = getRazorpayInstance();
+    razorpay = getRazorpayInstance();
     if (!razorpay) {
       const error = new Error('Payment gateway client could not be initialized');
       error.statusCode = 503;
       throw error;
     }
+    ensureRazorpayOrderTimeouts(razorpay);
+  }
 
-    const amountInPaise = Math.round(numAmount * 100);
-    const receipt = `dep_rcpt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  // 4. Database-backed fenced idempotency reservation / replay / reclaim
+  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
+  const reservationToken = crypto.randomBytes(12).toString('hex');
+  let claimedReservation = null;
+  let requiresReceiptRecoveryOnly = false;
 
-    try {
-      const rzpOrder = await razorpay.orders.create({
-        amount: amountInPaise,
-        currency: 'INR',
-        receipt,
-        notes: {
-          userId: userId.toString(),
-          type: 'wallet_deposit',
-        },
+  if (trimmedKey) {
+    const existingDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
+    if (existingDeposit) {
+      const resolved = await resolveExistingOrReclaimReservation(existingDeposit, {
+        userId,
+        numAmount,
+        selectedProvider,
+        newReservationToken: reservationToken,
       });
-      orderId = rzpOrder.id;
-    } catch (gatewayErr) {
-      const error = new Error(`Payment gateway order creation failed: ${gatewayErr.message}`);
-      error.statusCode = 502;
-      throw error;
+      if (resolved.replayResponse) {
+        return resolved.replayResponse;
+      }
+      claimedReservation = resolved.claimedReservation;
+      requiresReceiptRecoveryOnly = Boolean(resolved.requiresReceiptRecoveryOnly);
+    } else {
+      const depositReference = `DEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const initialExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
+      try {
+        claimedReservation = await Deposit.create({
+          user: userId,
+          wallet: wallet._id,
+          amount: numAmount,
+          currency: 'INR',
+          depositReference,
+          provider: selectedProvider,
+          status: 'pending',
+          idempotencyKey: trimmedKey,
+          reservationToken,
+          leaseExpiresAt: initialExpiry,
+          metadata: {
+            notes: {
+              type: 'wallet_deposit',
+              environment: process.env.NODE_ENV || 'development',
+            },
+            intentReservationState: 'reserving',
+            reservationToken,
+            leaseExpiresAt: initialExpiry,
+            reservationStartedAt: new Date(),
+          },
+          isTest: selectedProvider === 'mock',
+        });
+      } catch (createErr) {
+        if (createErr.code === 11000 || String(createErr?.message || '').includes('E11000')) {
+          const racedDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
+          if (racedDeposit) {
+            const resolved = await resolveExistingOrReclaimReservation(racedDeposit, {
+              userId,
+              numAmount,
+              selectedProvider,
+              newReservationToken: reservationToken,
+            });
+            if (resolved.replayResponse) {
+              return resolved.replayResponse;
+            }
+            claimedReservation = resolved.claimedReservation;
+            requiresReceiptRecoveryOnly = Boolean(resolved.requiresReceiptRecoveryOnly);
+          } else {
+            throw createErr;
+          }
+        } else {
+          throw createErr;
+        }
+      }
     }
-  } else if (selectedProvider === 'mock') {
-    if (process.env.NODE_ENV === 'production') {
-      const error = new Error('Mock deposit provider is blocked in production');
-      error.statusCode = 403;
-      error.code = 'ERR_PRODUCTION_BLOCKED';
-      throw error;
-    }
-
-    orderId = `mock_ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  } else {
-    const error = new Error('Unsupported deposit provider');
-    error.statusCode = 400;
-    throw error;
   }
 
-  // 5. Generate unique deposit reference
-  const depositReference = `DEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  // 5. Heartbeat renewal while holding an active DB lease
+  const effectiveHeartbeatIntervalMs =
+    process.env.NODE_ENV === 'test' &&
+    Number.isFinite(Number(internalOptions?.heartbeatIntervalMs)) &&
+    Number(internalOptions.heartbeatIntervalMs) >= 5
+      ? Number(internalOptions.heartbeatIntervalMs)
+      : RESERVATION_HEARTBEAT_INTERVAL_MS;
 
-  if (selectedProvider === 'mock') {
-    mockSignature = generateMockDepositSignature(depositReference, orderId);
-  }
+  let heartbeatTimer = null;
+  let leaseLost = false;
+  let leaseOwnershipUncertain = false;
+  let requestSettled = false;
 
-  // 6. Create Deposit record with status 'created'
-  const deposit = await Deposit.create({
-    user: userId,
-    wallet: wallet._id,
-    amount: numAmount,
-    currency: 'INR',
-    depositReference,
-    provider: selectedProvider,
-    orderId,
-    status: 'created',
-    idempotencyKey: trimmedKey || undefined,
-    metadata: {
-      notes: {
-        type: 'wallet_deposit',
-        environment: process.env.NODE_ENV || 'development',
-      },
-      mockSignature: selectedProvider === 'mock' ? mockSignature : undefined,
-    },
-    isTest: selectedProvider === 'mock',
-  });
-
-  return {
-    depositReference: deposit.depositReference,
-    orderId: deposit.orderId,
-    amount: deposit.amount,
-    currency: deposit.currency,
-    provider: deposit.provider,
-    status: deposit.status,
-    isTest: deposit.isTest,
-    ...(selectedProvider === 'mock' ? { mockSignature } : {}),
-    keyId:
-      selectedProvider === 'razorpay' && isRazorpayConfigured() && process.env.RAZORPAY_KEY_ID
-        ? String(process.env.RAZORPAY_KEY_ID).trim()
-        : '',
-    isIdempotent: false,
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
   };
+
+  if (claimedReservation && canUseDepositCas()) {
+    heartbeatTimer = setInterval(async () => {
+      if (requestSettled || leaseLost || leaseOwnershipUncertain) {
+        stopHeartbeat();
+        return;
+      }
+      try {
+        const renewed = await renewDepositReservationLease(
+          claimedReservation._id,
+          userId,
+          reservationToken
+        );
+        if (requestSettled) return;
+        if (!renewed) {
+          leaseLost = true;
+          stopHeartbeat();
+        }
+      } catch {
+        if (requestSettled) return;
+        leaseOwnershipUncertain = true;
+        stopHeartbeat();
+      }
+    }, effectiveHeartbeatIntervalMs);
+  }
+
+  const depositReference =
+    claimedReservation?.depositReference ||
+    `DEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+  try {
+    // Reclaimed stale/ambiguous reservations MUST check deterministic receipt first and never blind-create
+    if (claimedReservation && requiresReceiptRecoveryOnly && selectedProvider === 'razorpay') {
+      return await recoverAmbiguousReservationByReceipt({
+        razorpay,
+        reservation: claimedReservation,
+        userId,
+        reservationToken,
+        numAmount,
+      });
+    }
+
+    let orderId = '';
+    let mockSignature = '';
+
+    if (selectedProvider === 'razorpay') {
+      const amountInPaise = Math.round(numAmount * 100);
+      // Deterministic receipt within Razorpay 40-char limit enables safe order recovery
+      const receipt = depositReference;
+
+      try {
+        const rzpOrder = await runWithTimeout(
+          razorpay.orders.create({
+            amount: amountInPaise,
+            currency: 'INR',
+            receipt,
+            notes: {
+              userId: userId.toString(),
+              type: 'wallet_deposit',
+            },
+          }),
+          GATEWAY_ORDER_TIMEOUT_MS,
+          'Razorpay order creation'
+        );
+        orderId = rzpOrder.id;
+      } catch (gatewayErr) {
+        stopHeartbeat();
+        if (claimedReservation && (leaseLost || leaseOwnershipUncertain)) {
+          return await handleLostOrUncertainOwnership({
+            razorpay,
+            reservation: claimedReservation,
+            userId,
+            previousToken: reservationToken,
+            numAmount,
+            selectedProvider,
+            leaseLost,
+            leaseOwnershipUncertain,
+          });
+        }
+
+        const errMsg = `Payment gateway order creation failed: ${gatewayErr.message}`;
+
+        if (claimedReservation && isAmbiguousGatewayError(gatewayErr)) {
+          return await recoverAmbiguousReservationByReceipt({
+            razorpay,
+            reservation: claimedReservation,
+            userId,
+            reservationToken,
+            numAmount,
+            diagnosticMessage: errMsg,
+          });
+        }
+
+        if (claimedReservation) {
+          try {
+            await markIntentReservationGatewayFailed(
+              claimedReservation,
+              userId,
+              reservationToken,
+              errMsg
+            );
+          } catch (_) {}
+        }
+
+        const error = new Error(errMsg);
+        error.statusCode = 502;
+        throw error;
+      }
+    } else if (selectedProvider === 'mock') {
+      orderId = `mock_ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      mockSignature = generateMockDepositSignature(depositReference, orderId);
+    }
+
+    stopHeartbeat();
+
+    // Before accepting Razorpay response or finalizing: if lease was lost or ownership is uncertain,
+    // never finalize using the old token; reload DB and recover via deterministic receipt lookup.
+    if (claimedReservation && (leaseLost || leaseOwnershipUncertain)) {
+      return await handleLostOrUncertainOwnership({
+        razorpay,
+        reservation: claimedReservation,
+        userId,
+        previousToken: reservationToken,
+        numAmount,
+        selectedProvider,
+        leaseLost,
+        leaseOwnershipUncertain,
+      });
+    }
+
+    if (claimedReservation) {
+      return await finalizeDepositReservationFenced(
+        claimedReservation,
+        userId,
+        reservationToken,
+        {
+          orderId,
+          mockSignature,
+        }
+      );
+    }
+
+    const deposit = await Deposit.create({
+      user: userId,
+      wallet: wallet._id,
+      amount: numAmount,
+      currency: 'INR',
+      depositReference,
+      provider: selectedProvider,
+      orderId,
+      status: 'created',
+      metadata: {
+        notes: {
+          type: 'wallet_deposit',
+          environment: process.env.NODE_ENV || 'development',
+        },
+        ...(selectedProvider === 'mock' ? { mockSignature } : {}),
+      },
+      isTest: selectedProvider === 'mock',
+    });
+
+    return formatDepositIntentResponse(deposit, { isIdempotent: false, mockSignature });
+  } finally {
+    requestSettled = true;
+    stopHeartbeat();
+  }
 };
 
 /**
@@ -595,6 +1877,9 @@ export const processDepositCredit = async ({
       };
     }
 
+    // Enforce unique paymentId before claiming credit
+    await assertUniqueDepositPaymentId(depositId, effectivePaymentId);
+
     // 2. Atomic Single-Winner CAS claim:
     let claimedDeposit = null;
     const casAllowedStatuses = authorizedBankApproval
@@ -618,15 +1903,26 @@ export const processDepositCredit = async ({
     };
 
     if (typeof Deposit.findOneAndUpdate === 'function') {
-      const claimQuery = Deposit.findOneAndUpdate(
-        claimFilter,
-        updatePayload,
-        { new: true, ...sessionOpt }
-      );
-      claimedDeposit =
-        activeSession && typeof claimQuery?.session === 'function'
-          ? await claimQuery.session(activeSession)
-          : await claimQuery;
+      try {
+        const claimQuery = Deposit.findOneAndUpdate(
+          claimFilter,
+          updatePayload,
+          { new: true, ...sessionOpt }
+        );
+        claimedDeposit =
+          activeSession && typeof claimQuery?.session === 'function'
+            ? await claimQuery.session(activeSession)
+            : await claimQuery;
+      } catch (casErr) {
+        if (casErr.code === 11000 || String(casErr?.message || '').includes('E11000')) {
+          const dupErr = new Error(
+            'Duplicate payment ID: this gateway payment has already been linked to another deposit'
+          );
+          dupErr.statusCode = 409;
+          throw dupErr;
+        }
+        throw casErr;
+      }
     }
 
     // If atomic CAS claim was not won (another concurrent request claimed it or already completed)
@@ -1196,6 +2492,12 @@ export const verifyDeposit = async (
     };
   }
 
+  if (deposit.status === 'cancelled') {
+    const error = new Error('Deposit has been cancelled and cannot be verified');
+    error.statusCode = 400;
+    throw error;
+  }
+
   if (deposit.status === 'failed') {
     const error = new Error('Deposit has previously failed and cannot be verified');
     error.statusCode = 400;
@@ -1208,12 +2510,20 @@ export const verifyDeposit = async (
     throw error;
   }
 
+  await assertUniqueDepositPaymentId(deposit._id, paymentId);
+
   // 4. Verify cryptographic signature according to provider
   let isSignatureValid = false;
   const effectiveOrderId = orderId || deposit.orderId;
 
   if (orderId && deposit.orderId && String(orderId).trim() !== String(deposit.orderId).trim()) {
     const error = new Error('Gateway order ID does not match deposit record');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (deposit.provider === 'razorpay' && !effectiveOrderId) {
+    const error = new Error('Deposit intent order is not yet initialized');
     error.statusCode = 400;
     throw error;
   }
@@ -1229,9 +2539,48 @@ export const verifyDeposit = async (
   }
 
   if (!isSignatureValid) {
-    deposit.status = 'failed';
-    deposit.failureReason = 'Invalid cryptographic signature';
-    await deposit.save();
+    // Atomically mark deposit failed ONLY if it is still created or pending.
+    // Never overwrite completed, cancelled, or other terminal states.
+    if (canUseDepositCas()) {
+      const failedDoc = await Deposit.findOneAndUpdate(
+        {
+          _id: deposit._id,
+          status: { $in: ['created', 'pending'] },
+        },
+        {
+          $set: {
+            status: 'failed',
+            failureReason: 'Invalid cryptographic signature',
+          },
+          $push: {
+            statusHistory: {
+              status: 'failed',
+              changedBy: userId,
+              changedAt: new Date(),
+              notes: 'Invalid cryptographic signature',
+            },
+          },
+        },
+        { new: true }
+      );
+
+      if (failedDoc) {
+        deposit.status = failedDoc.status;
+        deposit.failureReason = failedDoc.failureReason;
+      } else {
+        const latestDeposit = await Deposit.findById(deposit._id);
+        if (latestDeposit) {
+          deposit.status = latestDeposit.status;
+          deposit.failureReason = latestDeposit.failureReason;
+        }
+      }
+    } else if (['created', 'pending'].includes(deposit.status)) {
+      deposit.status = 'failed';
+      deposit.failureReason = 'Invalid cryptographic signature';
+      if (typeof deposit.save === 'function') {
+        await deposit.save();
+      }
+    }
 
     const error = new Error('Invalid payment signature: verification failed');
     error.statusCode = 400;
@@ -1244,6 +2593,135 @@ export const verifyDeposit = async (
     paymentId,
     effectiveOrderId,
   });
+};
+
+/**
+ * Safely cancel or mark a user's uncredited gateway deposit intent as cancelled/failed.
+ * Completed, manual bank transfer, or third-party deposits cannot be cancelled here.
+ *
+ * @param {string|mongoose.Types.ObjectId} userId
+ * @param {string} depositReference
+ * @param {Object} [options]
+ * @param {'cancelled'|'failed'} [options.outcome='cancelled']
+ * @param {string} [options.reason='']
+ * @returns {Promise<Object>}
+ */
+export const cancelDepositIntent = async (
+  userId,
+  depositReference,
+  { outcome = 'cancelled', reason = '' } = {}
+) => {
+  const ref = String(depositReference || '').trim();
+  if (!ref) {
+    const error = new Error('Deposit reference is required');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const deposit = await Deposit.findOne({ depositReference: ref });
+  if (!deposit) {
+    const error = new Error('Deposit record not found');
+    error.statusCode = 404;
+    throw error;
+  }
+
+  if (deposit.user.toString() !== userId.toString()) {
+    const error = new Error('Forbidden: Deposit record does not belong to the authenticated user');
+    error.statusCode = 403;
+    throw error;
+  }
+
+  if (
+    deposit.provider === 'bank_transfer' ||
+    ['PENDING_VERIFICATION', 'ON_HOLD', 'APPROVED', 'REJECTED'].includes(deposit.status)
+  ) {
+    const error = new Error('Manual bank transfer deposits cannot be cancelled via checkout');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (deposit.status === 'completed' || deposit.status === 'COMPLETED') {
+    const error = new Error('Completed deposits cannot be cancelled');
+    error.statusCode = 409;
+    throw error;
+  }
+
+  if (
+    deposit.status === 'pending' &&
+    !deposit.orderId &&
+    deposit.metadata?.intentReservationState === 'reserving'
+  ) {
+    const error = new Error('Deposit creation is still in progress and cannot be cancelled yet');
+    error.statusCode = 409;
+    throw error;
+  }
+
+  if (deposit.status === 'cancelled' || deposit.status === 'failed') {
+    return {
+      success: true,
+      isAlreadySettled: true,
+      message: `Deposit is already ${deposit.status}`,
+      deposit,
+    };
+  }
+
+  const targetStatus = String(outcome || 'cancelled').toLowerCase() === 'failed' ? 'failed' : 'cancelled';
+  const safeReason =
+    typeof reason === 'string' && reason.trim()
+      ? reason.trim().slice(0, 300)
+      : targetStatus === 'failed'
+        ? 'Payment failed at gateway checkout'
+        : 'Cancelled by user before payment completion';
+
+  const updated = await Deposit.findOneAndUpdate(
+    {
+      _id: deposit._id,
+      user: deposit.user,
+      status: { $in: ['created', 'pending'] },
+    },
+    {
+      $set: {
+        status: targetStatus,
+        failureReason: safeReason,
+      },
+      $push: {
+        statusHistory: {
+          status: targetStatus,
+          changedBy: userId,
+          changedAt: new Date(),
+          notes: safeReason,
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    const latest = await Deposit.findById(deposit._id);
+    if (latest && (latest.status === 'completed' || latest.status === 'COMPLETED')) {
+      const error = new Error('Completed deposits cannot be cancelled');
+      error.statusCode = 409;
+      throw error;
+    }
+    if (latest && (latest.status === 'cancelled' || latest.status === 'failed')) {
+      return {
+        success: true,
+        isAlreadySettled: true,
+        message: `Deposit is already ${latest.status}`,
+        deposit: latest,
+      };
+    }
+    const error = new Error('Deposit cannot be cancelled in its current state');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  return {
+    success: true,
+    isAlreadySettled: false,
+    message: `Deposit marked as ${targetStatus}`,
+    deposit: updated,
+  };
 };
 
 /**
@@ -3788,18 +5266,8 @@ export const submitBankDepositRequest = async (
   // 2. Ensure user has a wallet
   const wallet = await getWalletByUserId(userId);
 
-  // 3. Validate amount
-  const numAmount = Number(amount);
-  if (!numAmount || !Number.isFinite(numAmount) || numAmount < 100 || numAmount > 500000) {
-    const error = new Error('Deposit amount must be between 100 and 500,000 INR');
-    error.statusCode = 400;
-    throw error;
-  }
-  if (Math.abs(Math.round(numAmount * 100) - numAmount * 100) > 1e-6) {
-    const error = new Error('Deposit amount cannot have more than 2 decimal places');
-    error.statusCode = 400;
-    throw error;
-  }
+  // 3. Validate amount consistently
+  const numAmount = validateDepositAmountValue(amount);
 
   // 4. Validate UTR (Bank Reference Number)
   if (!utr || typeof utr !== 'string') {

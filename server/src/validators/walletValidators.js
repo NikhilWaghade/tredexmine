@@ -264,9 +264,63 @@ export const validateAdminRejectWithdrawal = (req, res, next) => {
   next();
 };
 
+/**
+ * Validate Deposit Cancellation / Failure Report
+ */
+export const validateDepositCancel = (req, res, next) => {
+  const depositReference = req.params?.depositReference;
+  if (!depositReference || typeof depositReference !== 'string' || !depositReference.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation failed',
+      errors: ['Deposit reference parameter is required'],
+    });
+  }
+
+  if (req.body !== undefined && (req.body === null || typeof req.body !== 'object' || Array.isArray(req.body))) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation failed',
+      errors: ['Request body must be a JSON object'],
+    });
+  }
+
+  const body = req.body || {};
+  const errors = [];
+
+  for (const forbidden of ['status', 'balance', 'amount', 'creditedAt', 'user', 'wallet', 'paymentId', 'orderId']) {
+    if (forbidden in body) {
+      errors.push(`Client-supplied ${forbidden} field is not permitted`);
+    }
+  }
+
+  if (body.outcome !== undefined && body.outcome !== null) {
+    if (typeof body.outcome !== 'string' || !['cancelled', 'failed'].includes(body.outcome.trim().toLowerCase())) {
+      errors.push('Outcome must be either "cancelled" or "failed"');
+    }
+  }
+
+  if (body.reason !== undefined && body.reason !== null) {
+    if (typeof body.reason !== 'string' || body.reason.trim().length > 300) {
+      errors.push('Reason must be a string of at most 300 characters');
+    }
+  }
+
+  if (errors.length > 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation failed',
+      errors,
+    });
+  }
+
+  next();
+};
+
 export default {
   validateDepositIntent,
   validateDepositVerify,
+  validateDepositCancel,
   validateWithdrawalRequest,
   validateAdminRejectWithdrawal,
 };

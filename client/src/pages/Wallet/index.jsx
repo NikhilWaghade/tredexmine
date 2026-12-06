@@ -88,6 +88,7 @@ export function WalletPage() {
   const [gatewayConfig, setGatewayConfig] = useState({
     isConfigured: false,
     keyId: '',
+    isSandbox: false,
   });
 
   // Bank transfer configuration & feature flag state
@@ -148,6 +149,25 @@ export function WalletPage() {
   const hasLoadedOnceRef = useRef(false);
   const hasInitializedMethodRef = useRef(false);
   const hasUserSelectedMethodRef = useRef(false);
+  const depositLockRef = useRef(false);
+  const depositAttemptRef = useRef({ key: null, signature: null });
+
+  const getOrCreateDepositIdempotencyKey = useCallback((provider, amountNum) => {
+    const signature = `${provider}:${amountNum}`;
+    if (
+      depositAttemptRef.current.key &&
+      depositAttemptRef.current.signature === signature
+    ) {
+      return depositAttemptRef.current.key;
+    }
+    const nextKey = `dep_intent_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+    depositAttemptRef.current = { key: nextKey, signature };
+    return nextKey;
+  }, []);
+
+  const resetDepositAttempt = useCallback(() => {
+    depositAttemptRef.current = { key: null, signature: null };
+  }, []);
 
   useEffect(() => {
     contextWalletRef.current = contextWallet;
@@ -217,9 +237,15 @@ export function WalletPage() {
 
       if (configRes.status === 'fulfilled') {
         const cfg = configRes.value?.data || configRes.value || {};
+        const resolvedKeyId = cfg.keyId || '';
+        const resolvedIsSandbox =
+          typeof cfg.isSandbox === 'boolean'
+            ? cfg.isSandbox
+            : resolvedKeyId.startsWith('rzp_test_');
         setGatewayConfig({
           isConfigured: Boolean(cfg.isConfigured),
-          keyId: cfg.keyId || '',
+          keyId: resolvedKeyId,
+          isSandbox: resolvedIsSandbox,
         });
       }
 
@@ -396,35 +422,72 @@ export function WalletPage() {
   // Handle Deposit Submission
   const handleDepositSubmit = async (e) => {
     e.preventDefault();
+    if (depositLockRef.current || depositSubmitting) {
+      return;
+    }
     setFeedback(null);
 
     const amountNum = Number(depositAmount);
-    if (!amountNum || amountNum < 100 || amountNum > 500000) {
+    if (
+      !amountNum ||
+      !Number.isFinite(amountNum) ||
+      amountNum < 100 ||
+      amountNum > 500000 ||
+      Math.abs(Math.round(amountNum * 100) - amountNum * 100) > 1e-6
+    ) {
       setFeedback({
         type: 'error',
-        message: 'Deposit amount must be between ₹100 and ₹500,000',
+        message: 'Deposit amount must be between ₹100 and ₹500,000 (up to 2 decimal places)',
       });
       return;
     }
 
     const effectiveProvider = isDevSimulationAvailable ? depositProvider : 'razorpay';
+    const idempotencyKey = getOrCreateDepositIdempotencyKey(effectiveProvider, amountNum);
 
+    const releaseDepositLock = () => {
+      depositLockRef.current = false;
+      setDepositSubmitting(false);
+    };
+
+    depositLockRef.current = true;
     setDepositSubmitting(true);
-    try {
-      const idempotencyKey = `dep_intent_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    let keepSubmittingWhileModalOpen = false;
 
-      // 1. Create deposit intent
+    try {
+      // 1. Create or replay deposit intent (server-authoritative idempotency)
       const intentRes = await walletService.createDepositIntent({
         amount: amountNum,
         provider: effectiveProvider,
         idempotencyKey,
       });
 
-      if (!intentRes.success) {
+      if (!intentRes.success || !intentRes.data) {
         throw new Error(intentRes.message || 'Failed to initiate deposit intent');
       }
 
       const intentData = intentRes.data;
+
+      if (intentData.status === 'completed' || intentData.status === 'COMPLETED') {
+        resetDepositAttempt();
+        setFeedback({
+          type: 'success',
+          message: `Deposit of ${formatINR(intentData.amount ?? amountNum)} has already been verified and credited. Reference: ${intentData.depositReference}`,
+        });
+        await refreshWallet();
+        await loadWalletDetails();
+        setActiveTab('overview');
+        return;
+      }
+
+      if (intentData.status === 'cancelled' || intentData.status === 'failed') {
+        resetDepositAttempt();
+        setFeedback({
+          type: 'error',
+          message: `Previous deposit attempt (${intentData.depositReference}) was ${intentData.status}. Please submit again to start a fresh deposit.`,
+        });
+        return;
+      }
 
       // 2. In Development / Mock mode, complete server-side verification using secure mock token
       if (effectiveProvider === 'mock' && isDevSimulationAvailable) {
@@ -434,6 +497,7 @@ export function WalletPage() {
           signature: intentData.mockSignature,
         });
 
+        resetDepositAttempt();
         if (verifyRes.success) {
           setFeedback({
             type: 'success',
@@ -459,12 +523,14 @@ export function WalletPage() {
           throw new Error('Unable to load payment gateway checkout script. Please check your network connection.');
         }
 
+        let checkoutSettled = false;
+
         const options = {
           key: keyId,
-          amount: Math.round(amountNum * 100),
-          currency: 'INR',
+          amount: Math.round(Number(intentData.amount ?? amountNum) * 100),
+          currency: intentData.currency || 'INR',
           name: 'Minetrades',
-          description: `Wallet Deposit${isDevSimulationAvailable ? ' (Test Mode)' : ''} - Ref: ${intentData.depositReference}`,
+          description: `Wallet Deposit${gatewayConfig.isSandbox ? ' (Test Mode)' : ''} - Ref: ${intentData.depositReference}`,
           order_id: intentData.orderId,
           prefill: {
             name: user?.name || '',
@@ -474,6 +540,8 @@ export function WalletPage() {
             color: '#7A56D6',
           },
           handler: async (response) => {
+            checkoutSettled = true;
+            depositLockRef.current = true;
             setDepositSubmitting(true);
             try {
               const verifyRes = await walletService.verifyDeposit({
@@ -483,6 +551,7 @@ export function WalletPage() {
                 signature: response.razorpay_signature,
               });
 
+              resetDepositAttempt();
               if (verifyRes.success) {
                 setFeedback({
                   type: 'success',
@@ -495,44 +564,76 @@ export function WalletPage() {
                 throw new Error(verifyRes.message || 'Deposit verification failed');
               }
             } catch (verifyErr) {
+              resetDepositAttempt();
               setFeedback({
                 type: 'error',
                 message: verifyErr.response?.data?.message || verifyErr.message || 'Deposit verification failed',
               });
             } finally {
-              setDepositSubmitting(false);
+              releaseDepositLock();
             }
           },
           modal: {
-            ondismiss: () => {
-              setDepositSubmitting(false);
+            ondismiss: async () => {
+              if (checkoutSettled) return;
+              checkoutSettled = true;
+              try {
+                await walletService.cancelDepositIntent(intentData.depositReference, {
+                  outcome: 'cancelled',
+                  reason: 'User dismissed Razorpay checkout modal',
+                });
+              } catch {
+                // Best-effort cancellation notification; backend state remains authoritative
+              }
+              resetDepositAttempt();
               setFeedback({
                 type: 'error',
                 message: 'Deposit checkout was cancelled.',
               });
+              releaseDepositLock();
+              await loadWalletDetails();
             },
           },
         };
 
         const rzpInstance = new window.Razorpay(options);
-        rzpInstance.on('payment.failed', (resp) => {
-          setDepositSubmitting(false);
+        rzpInstance.on('payment.failed', async (resp) => {
+          if (checkoutSettled) return;
+          checkoutSettled = true;
           const reason = resp.error?.description || resp.error?.reason || 'Payment was declined by payment gateway';
+          try {
+            await walletService.cancelDepositIntent(intentData.depositReference, {
+              outcome: 'failed',
+              reason,
+            });
+          } catch {
+            // Best-effort failure notification; backend state remains authoritative
+          }
+          resetDepositAttempt();
           setFeedback({
             type: 'error',
             message: `Deposit failed: ${reason}`,
           });
+          releaseDepositLock();
+          await loadWalletDetails();
         });
+
         rzpInstance.open();
-        return;
+        keepSubmittingWhileModalOpen = true;
       }
     } catch (err) {
+      const status = err.response?.status;
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        resetDepositAttempt();
+      }
       setFeedback({
         type: 'error',
         message: err.response?.data?.message || err.message || 'Deposit failed. Please try again.',
       });
     } finally {
-      setDepositSubmitting(false);
+      if (!keepSubmittingWhileModalOpen) {
+        releaseDepositLock();
+      }
     }
   };
 
@@ -1435,8 +1536,20 @@ export function WalletPage() {
                             />
                             <span className="text-xs font-bold">Razorpay Gateway</span>
                           </div>
-                          <span className="text-[10px] bg-zinc-800 text-zinc-400 px-2 py-0.5 rounded-full">
-                            Test Gateway
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full border ${
+                              !gatewayConfig.isConfigured
+                                ? 'bg-amber-950/80 text-amber-300 border-amber-800/60'
+                                : gatewayConfig.isSandbox
+                                  ? 'bg-zinc-800 text-zinc-300 border-zinc-700'
+                                  : 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60'
+                            }`}
+                          >
+                            {!gatewayConfig.isConfigured
+                              ? 'Offline'
+                              : gatewayConfig.isSandbox
+                                ? 'Test Gateway'
+                                : 'Live Gateway'}
                           </span>
                         </label>
                       </div>
@@ -1449,8 +1562,20 @@ export function WalletPage() {
                           Payment Provider: Razorpay Secure Gateway
                         </span>
                       </div>
-                      <span className="text-[10px] bg-purple-950/80 text-purple-300 border border-purple-800/60 px-2 py-0.5 rounded-full font-bold">
-                        {gatewayConfig.isConfigured ? 'Online' : 'Offline'}
+                      <span
+                        className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
+                          !gatewayConfig.isConfigured
+                            ? 'bg-amber-950/80 text-amber-300 border-amber-800/60'
+                            : gatewayConfig.isSandbox
+                              ? 'bg-amber-950/80 text-amber-300 border-amber-800/60'
+                              : 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60'
+                        }`}
+                      >
+                        {!gatewayConfig.isConfigured
+                          ? 'Offline'
+                          : gatewayConfig.isSandbox
+                            ? 'Test Gateway'
+                            : 'Live Gateway'}
                       </span>
                     </div>
                   )}

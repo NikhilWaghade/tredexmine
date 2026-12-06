@@ -4,6 +4,7 @@ import {
   getTransactionsByUserId,
   createDepositIntent,
   verifyDeposit,
+  cancelDepositIntent,
   reconcileDepositRecord,
   reconcileWithdrawalRefund,
   getDepositsByUserId,
@@ -124,6 +125,33 @@ export const verifyDepositController = async (req, res, next) => {
       orderId,
       paymentId,
       signature,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Cancel or mark an eligible user deposit intent as cancelled/failed
+ * @route POST /api/v1/wallet/deposit/:depositReference/cancel
+ */
+export const cancelDepositController = async (req, res, next) => {
+  try {
+    const userId = req.user._id;
+    const { depositReference } = req.params;
+    const { outcome, reason } = req.body || {};
+
+    const result = await cancelDepositIntent(userId, depositReference, {
+      outcome,
+      reason,
     });
 
     return res.status(200).json(result);
@@ -771,6 +799,7 @@ export default {
   getTransactions,
   createDepositIntentController,
   verifyDepositController,
+  cancelDepositController,
   reconcileDepositAdminController,
   reconcileWithdrawalAdminController,
   getDepositsController,
