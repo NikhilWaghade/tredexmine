@@ -635,7 +635,7 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
         path.resolve(process.cwd(), '../client/.env.example'),
         'utf8'
       );
-      assert.match(prodEnv, /VITE_ENABLE_TEST_PAYMENT_SIMULATION=false/);
+      assert.match(prodEnv, /^VITE_ENABLE_TEST_PAYMENT_SIMULATION=false$/m);
     });
   });
 
