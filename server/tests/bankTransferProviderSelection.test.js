@@ -386,7 +386,7 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
       );
       assert.match(
         src,
-        /description: `Wallet Deposit\$\{isDevSimulationAvailable \? ' \(Test Mode\)' : ''\} - Ref: \$\{intentData\.depositReference\}`/
+        /description: `Wallet Deposit\$\{gatewayConfig\.isSandbox \? ' \(Test Mode\)' : ''\} - Ref: \$\{intentData\.depositReference\}`/
       );
     });
   });

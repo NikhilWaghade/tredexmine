@@ -243,7 +243,8 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           };
         }
 
-        if (deposit.status === 'failed') {
+        if (deposit.status === 'failed' || deposit.status === 'cancelled') {
+          const reason = deposit.status === 'cancelled' ? 'deposit_was_cancelled' : 'deposit_was_failed';
           await WebhookEvent.updateOne(
             { _id: eventDoc._id },
             {
@@ -256,7 +257,7 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
             },
             sessionOpt
           );
-          return { status: 'processed', reason: 'deposit_was_failed' };
+          return { status: 'processed', reason };
         }
       }
 
@@ -387,7 +388,7 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           }
         }
         const deposit = await Deposit.findOne({ orderId });
-        if (deposit && deposit.status !== 'completed') {
+        if (deposit && ['created', 'pending'].includes(deposit.status)) {
           deposit.status = 'failed';
           if (typeof deposit.save === 'function') {
             await deposit.save(sessionOpt);

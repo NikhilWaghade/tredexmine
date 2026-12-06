@@ -48,7 +48,6 @@ const depositSchema = new mongoose.Schema(
     paymentId: {
       type: String,
       trim: true,
-      sparse: true,
     },
     utr: {
       type: String,
@@ -120,6 +119,7 @@ const depositSchema = new mongoose.Schema(
           'pending',
           'completed',
           'failed',
+          'cancelled',
           'PENDING_VERIFICATION',
           'APPROVED',
           'REJECTED',
@@ -135,6 +135,16 @@ const depositSchema = new mongoose.Schema(
       type: String,
       trim: true,
       sparse: true,
+      index: true,
+    },
+    reservationToken: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    leaseExpiresAt: {
+      type: Date,
+      default: null,
       index: true,
     },
     creditedAt: {
@@ -162,6 +172,24 @@ const depositSchema = new mongoose.Schema(
 depositSchema.index({ user: 1, createdAt: -1 });
 // Unique sparse index for UTR to prevent duplicate bank deposits
 depositSchema.index({ utr: 1 }, { unique: true, sparse: true });
+// Enforce uniqueness for non-empty gateway payment IDs without colliding on null fields
+depositSchema.index(
+  { paymentId: 1 },
+  {
+    name: 'unique_deposit_paymentId',
+    unique: true,
+    partialFilterExpression: { paymentId: { $gt: '' } },
+  }
+);
+// Enforce per-user idempotency key uniqueness for non-empty keys
+depositSchema.index(
+  { user: 1, idempotencyKey: 1 },
+  {
+    name: 'unique_deposit_user_idempotencyKey',
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $gt: '' } },
+  }
+);
 
 depositSchema.set('toJSON', {
   transform: (doc, ret) => {

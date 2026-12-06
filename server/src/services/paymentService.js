@@ -7,6 +7,7 @@ import { Deposit } from '../models/Deposit.js';
 import { Transaction } from '../models/Transaction.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
 import { processDepositCredit, reconcileDepositRecord } from './walletService.js';
+import { dispatchQuarantineAlert } from '../utils/financialAlertService.js';
 import { calculateDailyEarning } from '../utils/planCalculations.js';
 import {
   processReferralRewardForPlanPurchase,
@@ -822,12 +823,115 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
           return validationRejection;
         }
 
+        // Reject duplicate paymentId if already linked to another deposit
+        if (paymentId) {
+          const dupPaymentDeposit = await Deposit.findOne({
+            paymentId: String(paymentId).trim(),
+            _id: { $ne: deposit._id },
+          });
+          if (dupPaymentDeposit && String(dupPaymentDeposit._id) !== String(deposit._id)) {
+            return rejectWebhookRecord({
+              record: deposit,
+              errorCategory: 'DUPLICATE_PAYMENT_ID',
+              reason: `Duplicate payment ID ${paymentId}: already linked to deposit ${dupPaymentDeposit.depositReference}`,
+              markFailed: false,
+            });
+          }
+        }
+
+        // Handle late capture webhook for cancelled or failed deposit safely without auto-credit
+        if (deposit.status === 'cancelled' || deposit.status === 'failed') {
+          deposit.metadata = {
+            ...deposit.metadata,
+            reconciliationRequiresManualReview: true,
+            lateWebhookCapturedAfterTermination: true,
+            lateWebhookEventId: eventId || undefined,
+            lateWebhookPaymentId: paymentId || undefined,
+            lateWebhookReceivedAt: new Date(),
+          };
+          if (typeof deposit.save === 'function') {
+            await deposit.save();
+          }
+          if (typeof Deposit.updateOne === 'function') {
+            try {
+              await Deposit.updateOne(
+                { _id: deposit._id },
+                {
+                  $set: {
+                    'metadata.reconciliationRequiresManualReview': true,
+                    'metadata.lateWebhookCapturedAfterTermination': true,
+                    'metadata.lateWebhookEventId': eventId || undefined,
+                    'metadata.lateWebhookPaymentId': paymentId || undefined,
+                    'metadata.lateWebhookReceivedAt': new Date(),
+                  },
+                }
+              );
+            } catch (_) {}
+          }
+
+          if (eventId) {
+            await WebhookEvent.updateOne(
+              { provider, eventId },
+              {
+                $set: {
+                  status: 'quarantined',
+                  resourceType: 'wallet_deposit',
+                  resourceReference: deposit.depositReference,
+                  orderId,
+                  paymentId: paymentId || '',
+                  lastErrorCategory: 'LATE_CAPTURE_ON_TERMINATED_DEPOSIT',
+                  lastErrorMessage: `Received ${eventType} webhook for ${deposit.status} deposit ${deposit.depositReference}; quarantined without automatic wallet credit.`,
+                  'metadata.requiresManualReview': true,
+                  'metadata.quarantinedAt': new Date(),
+                },
+              }
+            );
+          }
+
+          try {
+            await dispatchQuarantineAlert({
+              withdrawal: {
+                _id: deposit._id,
+                withdrawalReference: deposit.depositReference,
+                amount: deposit.amount,
+                currency: deposit.currency || 'INR',
+                status: deposit.status,
+                user: deposit.user,
+                metadata: deposit.metadata,
+              },
+              reason: `Late ${eventType} webhook received for ${deposit.status} deposit ${deposit.depositReference} (paymentId=${paymentId || 'N/A'}). Wallet was NOT credited.`,
+            });
+          } catch (_) {}
+
+          return {
+            status: 'quarantined',
+            orderId,
+            eventType,
+            type: 'wallet_deposit',
+            depositReference: deposit.depositReference,
+            reason: `Deposit is ${deposit.status}; late captured payment quarantined without crediting wallet`,
+          };
+        }
+
         // Execute atomic single-winner deposit credit
-        const creditResult = await processDepositCredit({
-          deposit,
-          paymentId: paymentId || deposit.paymentId,
-          effectiveOrderId: orderId,
-        });
+        let creditResult;
+        try {
+          creditResult = await processDepositCredit({
+            deposit,
+            paymentId: paymentId || deposit.paymentId,
+            effectiveOrderId: orderId,
+          });
+        } catch (creditErr) {
+          if (creditErr?.statusCode === 409) {
+            return rejectWebhookRecord({
+              record: deposit,
+              errorCategory: 'DUPLICATE_PAYMENT_ID',
+              reason: creditErr.message,
+              markFailed: false,
+            });
+          }
+          throw creditErr;
+        }
 
         if (eventId) {
           await WebhookEvent.updateOne(
@@ -912,16 +1016,18 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
 
         // Check Wallet Deposit
         const deposit = await Deposit.findOne({ orderId });
-        if (deposit && deposit.status !== 'completed') {
-          deposit.status = 'failed';
-          deposit.failureReason = paymentEntity?.error_description || 'Payment failed at gateway';
-          deposit.metadata = {
-            ...deposit.metadata,
-            errorCode: paymentEntity?.error_code,
-            errorDescription: paymentEntity?.error_description,
-            failedAt: new Date(),
-          };
-          await deposit.save();
+        if (deposit) {
+          if (['created', 'pending'].includes(deposit.status)) {
+            deposit.status = 'failed';
+            deposit.failureReason = paymentEntity?.error_description || 'Payment failed at gateway';
+            deposit.metadata = {
+              ...deposit.metadata,
+              errorCode: paymentEntity?.error_code,
+              errorDescription: paymentEntity?.error_description,
+              failedAt: new Date(),
+            };
+            await deposit.save();
+          }
 
           if (eventId) {
             await WebhookEvent.updateOne(

@@ -53,6 +53,19 @@ export const verifyDeposit = async (data) => {
 };
 
 /**
+ * Cancel or mark a deposit attempt as cancelled/failed
+ * @param {string} depositReference
+ * @param {Object} [data]
+ * @param {'cancelled'|'failed'} [data.outcome='cancelled']
+ * @param {string} [data.reason]
+ * @returns {Promise<Object>}
+ */
+export const cancelDepositIntent = async (depositReference, data = {}) => {
+  const response = await api.post(`/wallet/deposit/${depositReference}/cancel`, data);
+  return response.data;
+};
+
+/**
  * Fetch user's deposit history
  * @param {Object} [params]
  * @returns {Promise<Object>}
@@ -319,6 +332,7 @@ export default {
   submitBankDeposit,
   createDepositIntent,
   verifyDeposit,
+  cancelDepositIntent,
   getDeposits,
   createWithdrawal,
   getWithdrawals,
