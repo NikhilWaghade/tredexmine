@@ -8,6 +8,7 @@ import { AuditLog } from '../models/AuditLog.js';
 import { getWalletByUserId, persistAuditLog } from './walletService.js';
 import { isTransactionSupported } from './planService.js';
 import { calculateDailyEarning, toPaise, fromPaise } from '../utils/planCalculations.js';
+import { resolveDeploymentEnv, isSchedulerEnabled } from '../config/validateEnv.js';
 
 const DEFAULT_TIMEZONE = 'Asia/Kolkata';
 const DEFAULT_BATCH_SIZE = 100;
@@ -229,6 +230,25 @@ export const processDailyEarningForSubscription = async (subscription, options =
   const { terms } = eligibility;
   const durationDays = Number(subscription.durationDays || 30);
 
+  const { isProduction: deIsProd, isStaging: deIsStaging, appEnv: deAppEnv } =
+    resolveDeploymentEnv(process.env);
+  if (deIsProd && (subscription?.isTest === true || subscription?.environment === 'staging')) {
+    return {
+      status: 'skipped',
+      reason: 'test_subscription_blocked_in_production',
+      earningDate,
+      subscriptionId: subId,
+    };
+  }
+  if (deIsStaging && subscription?.environment === 'production') {
+    return {
+      status: 'skipped',
+      reason: 'live_subscription_blocked_in_staging',
+      earningDate,
+      subscriptionId: subId,
+    };
+  }
+
   // Cap total POSTED earnings strictly at subscription.durationDays
   const canQueryDailyEarning =
     mongoose.connection?.readyState === 1 || DailyEarning.findOne !== mongoose.Model.findOne;
@@ -250,6 +270,17 @@ export const processDailyEarningForSubscription = async (subscription, options =
   const txRef = `DAILY-EARN-${String(subId)}-${earningDate}`;
   const opKey = `DAILY_EARN:${String(subId)}:${earningDate}`;
   const earningDayDate = new Date(`${earningDate}T00:00:00.000Z`);
+
+  // Enforce wallet environment compatibility BEFORE creating or claiming any PENDING DailyEarning row
+  if (mongoose.connection?.readyState === 1 || Wallet.findOne !== mongoose.Model.findOne) {
+    const precheckWallet = await getWalletByUserId(userId);
+    if (deIsProd && (precheckWallet?.isTest === true || precheckWallet?.environment === 'staging')) {
+      throw new Error('Test or staging wallet cannot accrue daily earnings in production');
+    }
+    if (deIsStaging && (precheckWallet?.isTest !== true || precheckWallet?.environment === 'production')) {
+      throw new Error('Live wallet cannot accrue daily earnings in staging');
+    }
+  }
 
   // Step 1: Check existing record / handle controlled retry for FAILED entries
   const existing = await DailyEarning.findOne({ userPlan: subId, earningDate });
@@ -334,6 +365,14 @@ export const processDailyEarningForSubscription = async (subscription, options =
       status: 'PENDING',
       attempts: 1,
       description: `Daily Mining Yield: ${subscription.planName || 'Mining Plan'} (${earningDate})`,
+      ...(subscription?.isTest === true
+        ? { isTest: true }
+        : subscription?.isTest === false
+          ? { isTest: false }
+          : {}),
+      ...(subscription?.environment || deIsStaging || deIsProd
+        ? { environment: subscription?.environment || deAppEnv }
+        : {}),
       metadata: {
         opKey,
         ratePercentage: Number((terms.approvedDailyRate * 100).toFixed(4)),
@@ -384,8 +423,14 @@ export const processDailyEarningForSubscription = async (subscription, options =
   let createdTxId = null;
 
   try {
-    // Ensure wallet exists
+    // Ensure wallet exists and enforce environment isolation
     const currentWallet = await getWalletByUserId(userId);
+    if (deIsProd && (currentWallet?.isTest === true || currentWallet?.environment === 'staging')) {
+      throw new Error('Test or staging wallet cannot accrue daily earnings in production');
+    }
+    if (deIsStaging && (currentWallet?.isTest !== true || currentWallet?.environment === 'production')) {
+      throw new Error('Live wallet cannot accrue daily earnings in staging');
+    }
     const prevPlanIncomePaise = toPaise(currentWallet.planIncome || 0);
 
     // Atomic idempotent Wallet credit guarded by processedOperations
@@ -437,6 +482,12 @@ export const processDailyEarningForSubscription = async (subscription, options =
         reference: txRef,
         balanceBefore,
         balanceAfter,
+        ...(subscription?.isTest === true || currentWallet?.isTest === true
+          ? { isTest: true }
+          : currentWallet?.isTest === false
+            ? { isTest: false }
+            : {}),
+        ...(deIsStaging || deIsProd ? { environment: deAppEnv } : {}),
       };
       if (transactionStarted && session) {
         const createdTxs = await Transaction.create([txPayload], { session });
@@ -823,8 +874,8 @@ export const runDailyEarningsBatch = async (options = {}) => {
  */
 export const startDailyEarningsScheduler = (options = {}) => {
   if (isSchedulerActive) return;
-  if (process.env.DAILY_EARNINGS_SCHEDULER_ENABLED === 'false') return;
   if (process.env.NODE_ENV === 'test' && !options.forceInTest) return;
+  if (!isSchedulerEnabled('DAILY_EARNINGS_SCHEDULER_ENABLED')) return;
 
   const intervalMs = Math.max(
     60 * 1000,

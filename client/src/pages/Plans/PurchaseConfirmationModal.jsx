@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { planService, paymentService } from '../../services';
 import { Button } from '../../components/common';
 import { useAuth } from '../../context';
@@ -14,6 +14,8 @@ export function PurchaseConfirmationModal({
   // Payment gateway configuration state (Razorpay/UPI availability)
   const [gatewayConfig, setGatewayConfig] = useState({
     isConfigured: false,
+    financialOperationsEnabled: true,
+    unavailableMessage: '',
     keyId: '',
     currency: 'INR',
     isSandbox: false,
@@ -28,6 +30,22 @@ export function PurchaseConfirmationModal({
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState(null);
   const [activatedData, setActivatedData] = useState(null);
+  const planOrderAttemptRef = useRef({ key: null, planId: null });
+
+  const getOrCreatePlanOrderIdempotencyKey = (targetPlanId) => {
+    if (
+      planOrderAttemptRef.current.key &&
+      planOrderAttemptRef.current.planId === targetPlanId
+    ) {
+      return planOrderAttemptRef.current.key;
+    }
+    const nextKey =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `plan-ord-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    planOrderAttemptRef.current = { key: nextKey, planId: targetPlanId };
+    return nextKey;
+  };
 
   // Fetch gateway configuration on mount before user interacts with checkout options
   useEffect(() => {
@@ -39,9 +57,12 @@ export function PurchaseConfirmationModal({
 
         const config = response?.data || response || {};
         const configured = Boolean(config.isConfigured);
+        const financialOpsEnabled = config.financialOperationsEnabled !== false;
 
         setGatewayConfig({
           isConfigured: configured,
+          financialOperationsEnabled: financialOpsEnabled,
+          unavailableMessage: config.unavailableMessage || '',
           keyId: config.keyId || '',
           currency: config.currency || 'INR',
           isSandbox: Boolean(config.isSandbox),
@@ -58,6 +79,8 @@ export function PurchaseConfirmationModal({
         if (isMounted) {
           setGatewayConfig({
             isConfigured: false,
+            financialOperationsEnabled: true,
+            unavailableMessage: '',
             keyId: '',
             currency: 'INR',
             isSandbox: false,
@@ -100,9 +123,11 @@ export function PurchaseConfirmationModal({
     setError(null);
     setStatusMessage('Initiating secure gateway order...');
 
+    const idempotencyKey = getOrCreatePlanOrderIdempotencyKey(plan._id);
+
     try {
       // 1. Call backend order creation endpoint (server enforces MongoDB authoritative price)
-      const orderResponse = await paymentService.createPaymentOrder(plan._id);
+      const orderResponse = await paymentService.createPaymentOrder(plan._id, { idempotencyKey });
       if (!orderResponse.success || !orderResponse.data) {
         throw new Error(orderResponse.message || 'Failed to initialize payment order');
       }
@@ -155,6 +180,7 @@ export function PurchaseConfirmationModal({
             });
 
             if (verifyResponse.success) {
+              planOrderAttemptRef.current = { key: null, planId: null };
               setCheckoutState('success');
               setActivatedData(verifyResponse.data);
               // Refresh active subscriptions in parent component
@@ -177,6 +203,7 @@ export function PurchaseConfirmationModal({
         modal: {
           ondismiss: () => {
             if (checkoutState !== 'success' && checkoutState !== 'verifying') {
+              planOrderAttemptRef.current = { key: null, planId: null };
               setCheckoutState('idle');
               setStatusMessage('');
               setError('Payment was cancelled. You can retry checkout whenever ready.');
@@ -188,6 +215,7 @@ export function PurchaseConfirmationModal({
       const rzpInstance = new window.Razorpay(options);
 
       rzpInstance.on('payment.failed', (resp) => {
+        planOrderAttemptRef.current = { key: null, planId: null };
         setCheckoutState('error');
         const reason =
           resp.error?.description ||
@@ -198,6 +226,10 @@ export function PurchaseConfirmationModal({
 
       rzpInstance.open();
     } catch (err) {
+      const status = err.response?.status;
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        planOrderAttemptRef.current = { key: null, planId: null };
+      }
       setCheckoutState('error');
       const apiMsg =
         err.response?.data?.message ||
@@ -210,6 +242,14 @@ export function PurchaseConfirmationModal({
 
   // --- Existing Internal Wallet Balance Purchase Flow ---
   const handleWalletPurchase = async () => {
+    if (gatewayConfig.financialOperationsEnabled === false) {
+      setError(
+        gatewayConfig.unavailableMessage ||
+          'Financial operations are currently paused pending operational activation.'
+      );
+      return;
+    }
+
     setCheckoutState('verifying');
     setError(null);
     setStatusMessage('Deducting wallet balance & deploying node...');
@@ -232,6 +272,10 @@ export function PurchaseConfirmationModal({
         setError(response.message || 'Purchase could not be processed');
       }
     } catch (err) {
+      const status = err.response?.status;
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        planOrderAttemptRef.current = { key: null, planId: null };
+      }
       setCheckoutState('error');
       const apiMsg =
         err.response?.data?.message ||
@@ -369,7 +413,7 @@ export function PurchaseConfirmationModal({
               </div>
             </div>
 
-            {/* Payment Gateway Pending Configuration Alert Banner */}
+            {/* Financial Operations Paused or Payment Gateway Pending Configuration Alert Banner */}
             {!gatewayConfig.isConfigured && !isConfigLoading && (
               <div
                 id="gateway-pending-alert"
@@ -379,9 +423,16 @@ export function PurchaseConfirmationModal({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                 </svg>
                 <div className="flex-1">
-                  <span className="font-semibold block mb-0.5">Payment Gateway Pending Configuration</span>
+                  <span className="font-semibold block mb-0.5">
+                    {gatewayConfig.financialOperationsEnabled === false
+                      ? 'Financial Operations Paused'
+                      : 'Payment Gateway Pending Configuration'}
+                  </span>
                   <span className="text-amber-300/80 leading-relaxed">
-                    Online UPI checkout is temporarily disabled. Please use your internal wallet balance to activate this plan.
+                    {gatewayConfig.financialOperationsEnabled === false
+                      ? gatewayConfig.unavailableMessage ||
+                        'Plan purchases and online payments are currently paused pending operational activation.'
+                      : 'Online UPI checkout is temporarily disabled. Please use your internal wallet balance to activate this plan.'}
                   </span>
                 </div>
               </div>
@@ -429,10 +480,14 @@ export function PurchaseConfirmationModal({
                 <button
                   type="button"
                   id="checkout-method-wallet"
-                  onClick={() => setPaymentMethod('wallet')}
-                  disabled={isProcessing}
+                  onClick={() =>
+                    gatewayConfig.financialOperationsEnabled !== false && setPaymentMethod('wallet')
+                  }
+                  disabled={isProcessing || gatewayConfig.financialOperationsEnabled === false}
                   className={`p-3 rounded-xl border text-left transition-all ${
-                    paymentMethod === 'wallet'
+                    gatewayConfig.financialOperationsEnabled === false
+                      ? 'opacity-40 cursor-not-allowed bg-white/[0.01] border-white/5'
+                      : paymentMethod === 'wallet'
                       ? 'bg-purple-950/40 border-[#7A56D6] shadow-sm shadow-[#7A56D6]/30'
                       : 'bg-white/[0.02] border-white/10 hover:border-white/20'
                   }`}
@@ -557,7 +612,11 @@ export function PurchaseConfirmationModal({
                   onClick={handleWalletPurchase}
                   variant="primary"
                   size="md"
-                  disabled={!isSufficientWalletBalance || isProcessing}
+                  disabled={
+                    !isSufficientWalletBalance ||
+                    isProcessing ||
+                    gatewayConfig.financialOperationsEnabled === false
+                  }
                   className="w-full sm:w-auto"
                 >
                   {isProcessing ? (
@@ -568,6 +627,8 @@ export function PurchaseConfirmationModal({
                       </svg>
                       Deploying...
                     </span>
+                  ) : gatewayConfig.financialOperationsEnabled === false ? (
+                    'Financial Operations Paused'
                   ) : (
                     `Pay from Wallet (${formattedInrPrice})`
                   )}

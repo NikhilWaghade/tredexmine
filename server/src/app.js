@@ -9,6 +9,7 @@ import rateLimit from 'express-rate-limit';
 
 import apiRoutes from './routes/index.js';
 import { notFoundMiddleware, errorMiddleware } from './middleware/index.js';
+import { resolveDeploymentEnv } from './config/validateEnv.js';
 
 const app = express();
 
@@ -50,22 +51,27 @@ const normalizeOrigin = (value) => {
  * - STAGING_CLIENT_URL
  */
 const getAllowedOrigins = () => {
-  const origins = new Set([
-    // Production frontend domains
-    'https://minetrades.in',
-    'https://www.minetrades.in',
+  const { isStaging } = resolveDeploymentEnv(process.env);
+  const origins = new Set(
+    isStaging
+      ? []
+      : [
+          // Production frontend domains
+          'https://minetrades.in',
+          'https://www.minetrades.in',
 
-    // Legacy Vercel frontend
-    'https://minetrades-client.vercel.app',
+          // Legacy Vercel frontend
+          'https://minetrades-client.vercel.app',
 
-    // Local development
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
+          // Local development
+          'http://localhost:5173',
+          'http://127.0.0.1:5173',
+          'http://localhost:3000',
+          'http://127.0.0.1:3000',
 
-    'https://just-floralwhite-mosquito-59.hostingersite.com',
-  ]);
+          'https://just-floralwhite-mosquito-59.hostingersite.com',
+        ]
+  );
 
   const configuredOrigins = [
     process.env.CLIENT_URL,

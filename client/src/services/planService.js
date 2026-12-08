@@ -1,4 +1,8 @@
 import api from './api';
+import {
+  executeReadWithRetryAndDedup,
+  READ_ONLY_GET_TIMEOUT_MS,
+} from './readRequest';
 
 /**
  * Plan Service - Handles all backend communication for Cloud Mining Plans
@@ -6,11 +10,23 @@ import api from './api';
 
 /**
  * Fetch all active plans sorted by sortOrder
+ * Uses bounded 30s read-only timeout, transient GET retry/backoff, and in-flight deduplication.
+ * @param {Object} [options]
+ * @param {AbortSignal} [options.signal]
+ * @param {boolean} [options.forceRefresh=false]
  * @returns {Promise<{success: boolean, count: number, plans: Array}>}
  */
-export const getPlans = async () => {
-  const response = await api.get('/plans');
-  return response.data;
+export const getPlans = async (options = {}) => {
+  return executeReadWithRetryAndDedup({
+    key: 'GET:/plans',
+    signal: options.signal,
+    forceRefresh: Boolean(options.forceRefresh),
+    timeoutMs: READ_ONLY_GET_TIMEOUT_MS,
+    requestFn: async ({ signal, timeout }) => {
+      const response = await api.get('/plans', { signal, timeout });
+      return response.data;
+    },
+  });
 };
 
 export const getActivePlans = getPlans;
@@ -18,11 +34,20 @@ export const getActivePlans = getPlans;
 /**
  * Fetch a single active plan by its ID
  * @param {string} id - Plan MongoDB ObjectId
+ * @param {Object} [options]
+ * @param {AbortSignal} [options.signal]
  * @returns {Promise<{success: boolean, plan: Object}>}
  */
-export const getPlanById = async (id) => {
-  const response = await api.get(`/plans/${id}`);
-  return response.data;
+export const getPlanById = async (id, options = {}) => {
+  return executeReadWithRetryAndDedup({
+    key: `GET:/plans/${id}`,
+    signal: options.signal,
+    timeoutMs: READ_ONLY_GET_TIMEOUT_MS,
+    requestFn: async ({ signal, timeout }) => {
+      const response = await api.get(`/plans/${id}`, { signal, timeout });
+      return response.data;
+    },
+  });
 };
 
 /**
@@ -55,9 +80,17 @@ export const purchasePlan = async (id, options = {}) => {
  * Fetch active plans subscribed by the authenticated user
  * @returns {Promise<{success: boolean, count: number, userPlans: Array}>}
  */
-export const getMyActivePlans = async () => {
-  const response = await api.get('/plans/my/active');
-  return response.data;
+export const getMyActivePlans = async (options = {}) => {
+  return executeReadWithRetryAndDedup({
+    key: 'GET:/plans/my/active',
+    signal: options.signal,
+    forceRefresh: Boolean(options.forceRefresh),
+    timeoutMs: READ_ONLY_GET_TIMEOUT_MS,
+    requestFn: async ({ signal, timeout }) => {
+      const response = await api.get('/plans/my/active', { signal, timeout });
+      return response.data;
+    },
+  });
 };
 
 /**

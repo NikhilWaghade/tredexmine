@@ -15,7 +15,9 @@ export const validateDepositIntent = (req, res, next) => {
   }
 
   const errors = [];
-  const { amount, provider, idempotencyKey } = req.body;
+  const { amount, provider } = req.body;
+  const idempotencyKey =
+    req.body.idempotencyKey ?? req.headers?.['idempotency-key'] ?? req.headers?.['x-idempotency-key'];
 
   // Disallow client attempting to dictate status, reference, or balance
   if ('status' in req.body || 'depositReference' in req.body || 'balance' in req.body) {
@@ -40,13 +42,16 @@ export const validateDepositIntent = (req, res, next) => {
     }
   }
 
-  // Validate idempotencyKey if provided
-  if (idempotencyKey !== undefined && idempotencyKey !== null) {
-    if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length === 0) {
-      errors.push('Idempotency key must be a non-empty string');
-    } else if (idempotencyKey.trim().length > 255) {
-      errors.push('Idempotency key cannot exceed 255 characters');
-    }
+  // Require mandatory idempotencyKey for all new deposit intents so fenced reservation cannot be bypassed
+  if (
+    idempotencyKey === undefined ||
+    idempotencyKey === null ||
+    typeof idempotencyKey !== 'string' ||
+    idempotencyKey.trim().length === 0
+  ) {
+    errors.push('Idempotency key is required for deposit intent');
+  } else if (idempotencyKey.trim().length > 255) {
+    errors.push('Idempotency key cannot exceed 255 characters');
   }
 
   if (errors.length > 0) {
@@ -264,9 +269,63 @@ export const validateAdminRejectWithdrawal = (req, res, next) => {
   next();
 };
 
+/**
+ * Validate Deposit Cancellation / Failure Report
+ */
+export const validateDepositCancel = (req, res, next) => {
+  const depositReference = req.params?.depositReference;
+  if (!depositReference || typeof depositReference !== 'string' || !depositReference.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation failed',
+      errors: ['Deposit reference parameter is required'],
+    });
+  }
+
+  if (req.body !== undefined && (req.body === null || typeof req.body !== 'object' || Array.isArray(req.body))) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation failed',
+      errors: ['Request body must be a JSON object'],
+    });
+  }
+
+  const body = req.body || {};
+  const errors = [];
+
+  for (const forbidden of ['status', 'balance', 'amount', 'creditedAt', 'user', 'wallet', 'paymentId', 'orderId']) {
+    if (forbidden in body) {
+      errors.push(`Client-supplied ${forbidden} field is not permitted`);
+    }
+  }
+
+  if (body.outcome !== undefined && body.outcome !== null) {
+    if (typeof body.outcome !== 'string' || !['cancelled', 'failed'].includes(body.outcome.trim().toLowerCase())) {
+      errors.push('Outcome must be either "cancelled" or "failed"');
+    }
+  }
+
+  if (body.reason !== undefined && body.reason !== null) {
+    if (typeof body.reason !== 'string' || body.reason.trim().length > 300) {
+      errors.push('Reason must be a string of at most 300 characters');
+    }
+  }
+
+  if (errors.length > 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation failed',
+      errors,
+    });
+  }
+
+  next();
+};
+
 export default {
   validateDepositIntent,
   validateDepositVerify,
+  validateDepositCancel,
   validateWithdrawalRequest,
   validateAdminRejectWithdrawal,
 };

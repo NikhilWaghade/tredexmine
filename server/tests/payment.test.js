@@ -56,14 +56,59 @@ describe('Payment & UPI Gateway Integration Tests', () => {
     process.env.RAZORPAY_WEBHOOK_SECRET = testWebhookSecret;
 
     // Use mock Razorpay client in tests to avoid external network calls
+    const mockOrders = new Map();
     setRazorpayInstance({
       orders: {
-        create: async (params) => ({
-          id: 'order_mock_id_12345',
-          amount: params.amount,
-          currency: params.currency,
-          receipt: params.receipt,
+        create: async (params) => {
+          const ord = {
+            id: 'order_mock_id_12345',
+            amount: params.amount,
+            currency: params.currency,
+            receipt: params.receipt,
+            notes: params.notes || {},
+          };
+          mockOrders.set(ord.id, ord);
+          return ord;
+        },
+        fetch: async (orderId) =>
+          mockOrders.get(orderId) || { id: orderId, amount: 30000, currency: 'INR', status: 'paid' },
+        fetchPayments: async (orderId) => ({
+          entity: 'collection',
+          count: 1,
+          items: [
+            {
+              id: `pay_for_${orderId}`,
+              order_id: orderId,
+              amount: orderId === 'order_webhook_captured_789' ? 50000 : (mockOrders.get(orderId)?.amount ?? 30000),
+              currency: 'INR',
+              status: 'captured',
+              captured: true,
+              amount_refunded: 0,
+              notes: { userId: mockUserId.toString() },
+            },
+          ],
         }),
+      },
+      payments: {
+        fetch: async (paymentId) => {
+          const orderId =
+            paymentId === 'pay_webhook_captured_999'
+              ? 'order_webhook_captured_789'
+              : paymentId === 'pay_valid_activate_456'
+                ? 'order_valid_activate_123'
+                : 'order_mock_id_12345';
+          const amount = paymentId === 'pay_webhook_captured_999' ? 50000 : 30000;
+          return {
+            id: paymentId,
+            order_id: orderId,
+            amount,
+            currency: 'INR',
+            status: 'captured',
+            captured: true,
+            amount_refunded: 0,
+            notes: { userId: mockUserId.toString() },
+          };
+        },
       },
     });
 
@@ -338,9 +383,13 @@ describe('Payment & UPI Gateway Integration Tests', () => {
         },
       };
 
-      Payment.findOne = () => ({
-        populate: () => Promise.resolve(mockPayment),
-      });
+      Payment.findOne = (query = {}) => {
+        const res = query.paymentId ? null : mockPayment;
+        return {
+          populate: () => Promise.resolve(res),
+          then: (resolve) => resolve(res),
+        };
+      };
 
       try {
         const res = await fetch(`${baseUrl}/api/v1/payments/verify`, {
@@ -391,9 +440,13 @@ describe('Payment & UPI Gateway Integration Tests', () => {
         },
       };
 
-      Payment.findOne = () => ({
-        populate: () => Promise.resolve(mockPayment),
-      });
+      Payment.findOne = (query = {}) => {
+        const res = query.paymentId ? null : mockPayment;
+        return {
+          populate: () => Promise.resolve(res),
+          then: (resolve) => resolve(res),
+        };
+      };
 
       try {
         const res = await fetch(`${baseUrl}/api/v1/payments/verify`, {
@@ -465,9 +518,13 @@ describe('Payment & UPI Gateway Integration Tests', () => {
         },
       };
 
-      Payment.findOne = () => ({
-        populate: () => Promise.resolve(mockPayment),
-      });
+      Payment.findOne = (query = {}) => {
+        const res = query.paymentId ? null : mockPayment;
+        return {
+          populate: () => Promise.resolve(res),
+          then: (resolve) => resolve(res),
+        };
+      };
 
       UserPlan.findOne = async () => null;
 
@@ -699,9 +756,13 @@ describe('Payment & UPI Gateway Integration Tests', () => {
         },
       };
 
-      Payment.findOne = () => ({
-        populate: () => Promise.resolve(mockPayment),
-      });
+      Payment.findOne = (query = {}) => {
+        const res = query.paymentId ? null : mockPayment;
+        return {
+          populate: () => Promise.resolve(res),
+          then: (resolve) => resolve(res),
+        };
+      };
 
       UserPlan.findOne = async () => null;
       UserPlan.create = async () => ({

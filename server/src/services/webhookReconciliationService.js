@@ -5,10 +5,29 @@ import { Payment } from '../models/Payment.js';
 import { Transaction } from '../models/Transaction.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { User } from '../models/User.js';
-import { processDepositCredit, reconcileDepositRecord } from './walletService.js';
-import { activatePlanForPayment } from './paymentService.js';
+import {
+  processDepositCredit,
+  reconcileDepositRecord,
+  isTestDepositRecord,
+} from './walletService.js';
+import { activatePlanForPayment, isTestPaymentRecord } from './paymentService.js';
 import { isTransactionSupported } from './planService.js';
 import { dispatchQuarantineAlert } from '../utils/financialAlertService.js';
+import {
+  resolveDeploymentEnv,
+  isSchedulerEnabled,
+} from '../config/validateEnv.js';
+import {
+  classifyFinancialRecordProvenance,
+  FINANCIAL_PROVENANCE,
+} from '../config/financialProvenance.js';
+import {
+  isRazorpayTestMode,
+  isRazorpayConfigured,
+  getRazorpayInstance,
+  verifyRazorpayCapturedPaymentEvidence,
+  resolveCapturedPaymentForRazorpayOrder,
+} from '../config/razorpay.js';
 
 export const DUAL_REVIEW_THRESHOLD = 10000; // INR 10,000 threshold for mandatory second-admin approval
 
@@ -94,14 +113,15 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
 
       if (deposit) {
         if (deposit.status === 'completed') {
-          // Verify ledger entry exists
           const existingTxQuery = Transaction.findOne({ reference: deposit.depositReference });
           const existingTx =
             session && typeof existingTxQuery?.session === 'function'
               ? await existingTxQuery.session(session)
               : await existingTxQuery;
+          const missingPidOnCompletedRazorpay =
+            deposit.provider === 'razorpay' && !String(deposit.paymentId || '').trim();
 
-          if (existingTx) {
+          if (existingTx && !missingPidOnCompletedRazorpay) {
             await WebhookEvent.updateOne(
               { _id: eventDoc._id },
               {
@@ -117,9 +137,12 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
             return { status: 'processed', reason: 'deposit_already_completed' };
           }
 
-          // Ledger missing after crash: safe forward-reconstruction
+          // Missing ledger OR completed Razorpay deposit missing paymentId: run hardened reconciler
           const reconcileRes = await reconcileDepositRecord(deposit.depositReference);
-          if (reconcileRes?.status === 'recovered' || reconcileRes?.status === 'consistent') {
+          if (
+            !reconcileRes?.quarantined &&
+            (reconcileRes?.status === 'recovered' || reconcileRes?.status === 'consistent')
+          ) {
             await WebhookEvent.updateOne(
               { _id: eventDoc._id },
               {
@@ -135,13 +158,13 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
             return { status: 'processed', reason: 'deposit_ledger_reconstructed' };
           }
 
-          // Indeterminate or quarantined ledger recovery
+          // Indeterminate or quarantined ledger / missing paymentId recovery
           await WebhookEvent.updateOne(
             { _id: eventDoc._id },
             {
               $set: {
                 status: 'quarantined',
-                lastErrorCategory: 'LEDGER_RECOVERY_UNCERTAIN',
+                lastErrorCategory: reconcileRes?.anomaly || 'LEDGER_RECOVERY_UNCERTAIN',
                 lastErrorMessage: reconcileRes?.message || 'Deposit ledger recovery requires manual audit',
                 'metadata.requiresManualReview': true,
                 'metadata.quarantinedAt': new Date(),
@@ -152,10 +175,39 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           return { status: 'quarantined', reason: 'deposit_ledger_quarantined' };
         }
 
+        const {
+          nodeEnv: recNodeEnv,
+          isProduction: recIsProd,
+          isStaging: recIsStaging,
+          razorpayTestModeAllowed: recTestAllowed,
+        } = resolveDeploymentEnv(process.env);
+        const depositProvenance = classifyFinancialRecordProvenance(deposit, { kind: 'deposit' });
+        const isDepositProvenanceUncertain =
+          recNodeEnv === 'production' &&
+          (depositProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS ||
+            depositProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY);
+        const isDepositTestOrMock = isTestDepositRecord(deposit);
+        const isLiveInStaging =
+          recIsStaging &&
+          (depositProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+            deposit.gatewayMode === 'live' ||
+            deposit.environment === 'production');
+        const isMockInProdOrStaging =
+          (deposit.provider === 'mock' || depositProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          recNodeEnv === 'production';
+        const isTestBlocked =
+          isDepositTestOrMock &&
+          (recIsProd ||
+            isMockInProdOrStaging ||
+            (recIsStaging &&
+              !(recTestAllowed && isRazorpayTestMode(process.env) && deposit.provider === 'razorpay')));
+
         if (
           deposit.provider === 'bank_transfer' ||
           ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(deposit.status) ||
-          ((deposit.isTest === true || deposit.provider === 'mock') && process.env.NODE_ENV === 'production')
+          isDepositProvenanceUncertain ||
+          isLiveInStaging ||
+          isTestBlocked
         ) {
           await WebhookEvent.updateOne(
             { _id: eventDoc._id },
@@ -216,12 +268,116 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
             return { status: 'quarantined', reason: 'amount_mismatch' };
           }
 
+          let effectivePaymentId = String(paymentId || deposit.paymentId || '').trim();
+          let gatewayPaymentEvidence = null;
+
+          if (deposit.provider === 'razorpay') {
+            const expectedAmountPaise = Math.round(Number(deposit.amount) * 100);
+            const expectedCurrency = deposit.currency || 'INR';
+
+            if (!effectivePaymentId) {
+              if (!isRazorpayConfigured() && recNodeEnv !== 'production') {
+                await WebhookEvent.updateOne(
+                  { _id: eventDoc._id },
+                  {
+                    $set: {
+                      status: 'quarantined',
+                      lastErrorCategory: 'ORDER_PAID_MISSING_PAYMENT_ID',
+                      lastErrorMessage: `Cannot reconcile Razorpay webhook for ${deposit.depositReference} without paymentId`,
+                      'metadata.requiresManualReview': true,
+                      'metadata.quarantinedAt': new Date(),
+                    },
+                  },
+                  sessionOpt
+                );
+                return { status: 'quarantined', reason: 'missing_payment_id' };
+              }
+              const resolved = await resolveCapturedPaymentForRazorpayOrder({
+                razorpay: getRazorpayInstance(),
+                orderId,
+                expectedAmountPaise,
+                expectedCurrency,
+                expectedUserId: deposit.user,
+                requireLiveMode: recIsProd,
+              });
+              if (resolved.status === 'gateway_timeout' || resolved.status === 'gateway_error') {
+                throw new Error(resolved.reason || 'Gateway verification failed');
+              }
+              if (resolved.status !== 'captured' || !resolved.payment?.id) {
+                await WebhookEvent.updateOne(
+                  { _id: eventDoc._id },
+                  {
+                    $set: {
+                      status: 'quarantined',
+                      lastErrorCategory: `RECONCILE_${String(resolved.status || 'UNVERIFIED').toUpperCase()}`,
+                      lastErrorMessage: resolved.reason || 'Gateway did not confirm captured payment',
+                      'metadata.requiresManualReview': true,
+                      'metadata.quarantinedAt': new Date(),
+                    },
+                  },
+                  sessionOpt
+                );
+                return { status: 'quarantined', reason: 'gateway_capture_not_confirmed' };
+              }
+              effectivePaymentId = String(resolved.payment.id).trim();
+              gatewayPaymentEvidence = {
+                verified: true,
+                paymentId: effectivePaymentId,
+                orderId,
+                amount: Number(resolved.payment.amount),
+                currency: String(resolved.payment.currency || expectedCurrency).toUpperCase(),
+                status: 'captured',
+                raw: resolved.payment,
+              };
+            } else if (isRazorpayConfigured() || recNodeEnv === 'production') {
+              try {
+                gatewayPaymentEvidence = await verifyRazorpayCapturedPaymentEvidence({
+                  razorpay: getRazorpayInstance(),
+                  orderId,
+                  paymentId: effectivePaymentId,
+                  expectedAmountPaise,
+                  expectedCurrency,
+                  expectedUserId: deposit.user,
+                  requireLiveMode: recIsProd,
+                });
+              } catch (gwErr) {
+                if (gwErr.isGatewayError || gwErr.isTimeout) {
+                  throw gwErr;
+                }
+                await WebhookEvent.updateOne(
+                  { _id: eventDoc._id },
+                  {
+                    $set: {
+                      status: 'quarantined',
+                      lastErrorCategory: gwErr.code || 'GATEWAY_CAPTURE_REJECTED',
+                      lastErrorMessage: gwErr.message,
+                      'metadata.requiresManualReview': true,
+                      'metadata.quarantinedAt': new Date(),
+                    },
+                  },
+                  sessionOpt
+                );
+                return { status: 'quarantined', reason: 'gateway_capture_rejected' };
+              }
+            } else {
+              gatewayPaymentEvidence = {
+                verified: true,
+                paymentId: effectivePaymentId,
+                orderId,
+                amount: expectedAmountPaise,
+                currency: String(expectedCurrency).toUpperCase(),
+                status: 'captured',
+              };
+            }
+          }
+
           // Safe atomic single-winner credit via walletService with session propagation
           const creditResult = await processDepositCredit({
             deposit,
-            paymentId: paymentId || deposit.paymentId,
+            paymentId: effectivePaymentId,
             effectiveOrderId: orderId,
             session,
+            gatewayPaymentEvidence,
           });
 
           await WebhookEvent.updateOne(
@@ -243,7 +399,8 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           };
         }
 
-        if (deposit.status === 'failed') {
+        if (deposit.status === 'failed' || deposit.status === 'cancelled') {
+          const reason = deposit.status === 'cancelled' ? 'deposit_was_cancelled' : 'deposit_was_failed';
           await WebhookEvent.updateOne(
             { _id: eventDoc._id },
             {
@@ -256,7 +413,7 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
             },
             sessionOpt
           );
-          return { status: 'processed', reason: 'deposit_was_failed' };
+          return { status: 'processed', reason };
         }
       }
 
@@ -270,6 +427,52 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           : await populatedPaymentQuery;
 
       if (payment) {
+        const {
+          nodeEnv: payRecNodeEnv,
+          isProduction: payRecIsProd,
+          isStaging: payRecIsStaging,
+          razorpayTestModeAllowed: payRecTestAllowed,
+        } = resolveDeploymentEnv(process.env);
+        const paymentProvenance = classifyFinancialRecordProvenance(payment, { kind: 'payment' });
+        const isPaymentProvenanceUncertain =
+          payRecNodeEnv === 'production' &&
+          (paymentProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS ||
+            paymentProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY);
+        const paymentIsTest = isTestPaymentRecord(payment);
+        const paymentDevSimBlocked =
+          (payment.gateway === 'dev_simulation' ||
+            payment.metadata?.isDevSimulation === true ||
+            paymentProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          payRecNodeEnv === 'production';
+        const paymentLiveInStaging =
+          payRecIsStaging &&
+          (paymentProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+            payment.gatewayMode === 'live' ||
+            payment.environment === 'production');
+        const paymentTestBlocked =
+          paymentIsTest &&
+          (payRecIsProd ||
+            paymentDevSimBlocked ||
+            (payRecIsStaging &&
+              !(payRecTestAllowed && isRazorpayTestMode(process.env) && payment.gateway === 'razorpay')));
+
+        if (isPaymentProvenanceUncertain || paymentLiveInStaging || paymentTestBlocked) {
+          await WebhookEvent.updateOne(
+            { _id: eventDoc._id },
+            {
+              $set: {
+                status: 'quarantined',
+                lastErrorCategory: 'UNSUPPORTED_WEBHOOK_PAYMENT_STATE',
+                lastErrorMessage: `Webhook reconciliation blocked for payment ${payment.orderId} across environment boundary`,
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
+              },
+            },
+            sessionOpt
+          );
+          return { status: 'quarantined', reason: 'payment_environment_isolation_blocked' };
+        }
+
         if (payment.userPlan) {
           await WebhookEvent.updateOne(
             { _id: eventDoc._id },
@@ -287,9 +490,10 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
         }
 
         const expectedAmountPaise = payment.amountInPaise ?? Math.round(Number(payment.amount) * 100);
+        const expectedPaymentCurrency = String(payment.currency || 'INR').toUpperCase();
         if (
           (eventDoc.metadata?.currency &&
-            String(eventDoc.metadata.currency).toUpperCase() !== String(payment.currency || 'INR').toUpperCase()) ||
+            String(eventDoc.metadata.currency).toUpperCase() !== expectedPaymentCurrency) ||
           (!options.isManualAdminResolution &&
             eventDoc.metadata?.amount !== undefined &&
             eventDoc.metadata?.amount !== null &&
@@ -311,7 +515,89 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           return { status: 'quarantined', reason: 'payment_metadata_mismatch' };
         }
 
-        await activatePlanForPayment(payment, paymentId || '', '', { session });
+        let effectivePaymentId = String(paymentId || payment.paymentId || '').trim();
+        const isRazorpayPlanPayment = !payment.gateway || payment.gateway === 'razorpay';
+        if (isRazorpayPlanPayment && !options.isManualAdminResolution) {
+          if (!effectivePaymentId) {
+            if (!(isRazorpayConfigured() || payRecNodeEnv === 'production')) {
+              await WebhookEvent.updateOne(
+                { _id: eventDoc._id },
+                {
+                  $set: {
+                    status: 'quarantined',
+                    lastErrorCategory: 'ORDER_PAID_MISSING_PAYMENT_ID',
+                    lastErrorMessage: `Cannot reconcile Razorpay plan webhook for ${payment.orderId} without paymentId`,
+                    'metadata.requiresManualReview': true,
+                    'metadata.quarantinedAt': new Date(),
+                  },
+                },
+                sessionOpt
+              );
+              return { status: 'quarantined', reason: 'missing_payment_id' };
+            }
+
+            const resolved = await resolveCapturedPaymentForRazorpayOrder({
+              razorpay: getRazorpayInstance(),
+              orderId,
+              expectedAmountPaise,
+              expectedCurrency: expectedPaymentCurrency,
+              expectedUserId: payment.user,
+              requireLiveMode: payRecIsProd,
+            });
+            if (resolved.status === 'gateway_timeout' || resolved.status === 'gateway_error') {
+              throw new Error(resolved.reason || 'Gateway verification failed');
+            }
+            if (resolved.status !== 'captured' || !resolved.payment?.id) {
+              await WebhookEvent.updateOne(
+                { _id: eventDoc._id },
+                {
+                  $set: {
+                    status: 'quarantined',
+                    lastErrorCategory: `RECONCILE_${String(resolved.status || 'UNVERIFIED').toUpperCase()}`,
+                    lastErrorMessage: resolved.reason || 'Gateway did not confirm captured plan payment',
+                    'metadata.requiresManualReview': true,
+                    'metadata.quarantinedAt': new Date(),
+                  },
+                },
+                sessionOpt
+              );
+              return { status: 'quarantined', reason: 'gateway_capture_not_confirmed' };
+            }
+            effectivePaymentId = String(resolved.payment.id).trim();
+          } else if (isRazorpayConfigured() || payRecNodeEnv === 'production') {
+            try {
+              await verifyRazorpayCapturedPaymentEvidence({
+                razorpay: getRazorpayInstance(),
+                orderId,
+                paymentId: effectivePaymentId,
+                expectedAmountPaise,
+                expectedCurrency: expectedPaymentCurrency,
+                expectedUserId: payment.user,
+                requireLiveMode: payRecIsProd,
+              });
+            } catch (gwErr) {
+              if (gwErr.isGatewayError || gwErr.isTimeout) {
+                throw gwErr;
+              }
+              await WebhookEvent.updateOne(
+                { _id: eventDoc._id },
+                {
+                  $set: {
+                    status: 'quarantined',
+                    lastErrorCategory: gwErr.code || 'GATEWAY_CAPTURE_REJECTED',
+                    lastErrorMessage: gwErr.message,
+                    'metadata.requiresManualReview': true,
+                    'metadata.quarantinedAt': new Date(),
+                  },
+                },
+                sessionOpt
+              );
+              return { status: 'quarantined', reason: 'gateway_capture_rejected' };
+            }
+          }
+        }
+
+        await activatePlanForPayment(payment, effectivePaymentId, '', { session });
         await WebhookEvent.updateOne(
           { _id: eventDoc._id },
           {
@@ -387,7 +673,7 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           }
         }
         const deposit = await Deposit.findOne({ orderId });
-        if (deposit && deposit.status !== 'completed') {
+        if (deposit && ['created', 'pending'].includes(deposit.status)) {
           deposit.status = 'failed';
           if (typeof deposit.save === 'function') {
             await deposit.save(sessionOpt);
@@ -408,18 +694,21 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
       return { status: 'processed', reason: 'payment_failed_marked' };
     }
 
-    // 3. Unhandled event types
+    // 3. Unhandled / unsupported event types (or unresolved refund events) require manual review
     await WebhookEvent.updateOne(
       { _id: eventDoc._id },
       {
         $set: {
-          status: 'processed',
-          processedAt: new Date(),
+          status: 'quarantined',
+          lastErrorCategory: 'UNSUPPORTED_WEBHOOK_EVENT_TYPE',
+          lastErrorMessage: `Unsupported stale webhook event type "${eventType || 'unknown'}" requires reconciliation`,
+          'metadata.requiresManualReview': true,
+          'metadata.quarantinedAt': new Date(),
         },
       },
       sessionOpt
     );
-    return { status: 'processed', reason: 'unhandled_event_type_closed' };
+    return { status: 'quarantined', reason: 'unsupported_event_type_requires_review' };
   } catch (err) {
     if (eventDoc.attempts >= maxAttempts) {
       await WebhookEvent.updateOne(
@@ -566,6 +855,10 @@ let isSchedulerActive = false;
  */
 export const startWebhookReconciliationScheduler = (options = {}) => {
   if (schedulerTimer || isSchedulerActive) {
+    return;
+  }
+
+  if (!isSchedulerEnabled('WEBHOOK_RECONCILIATION_SCHEDULER_ENABLED')) {
     return;
   }
 

@@ -330,39 +330,6 @@ export function AdminWithdrawalsPage() {
     }
   };
 
-  // Handle Status Advance (Processing, Completed, Failed)
-  const handleUpdateStatus = async (id, targetStatus) => {
-    const confirmMsg =
-      targetStatus === 'FAILED'
-        ? 'Mark withdrawal as FAILED? This will refund the reserved balance to the user.'
-        : `Update withdrawal status to ${targetStatus}?`;
-
-    if (!window.confirm(confirmMsg)) return;
-
-    setActionLoading(true);
-    setFeedback(null);
-    try {
-      const res = await walletService.updateWithdrawalStatusAdmin(id, {
-        status: targetStatus,
-        adminNotes: `Status advanced to ${targetStatus} via Admin Console (Dev Test)`,
-      });
-      if (res.success) {
-        setFeedback({
-          type: 'success',
-          message: `Status updated to ${targetStatus}.`,
-        });
-        await fetchWithdrawals();
-      }
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        message: err.response?.data?.message || err.message || 'Failed to update status',
-      });
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
   // Inspect details & transactions
   const handleInspect = async (id) => {
     setInspectItem(id);

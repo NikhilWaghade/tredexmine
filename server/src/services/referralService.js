@@ -6,6 +6,11 @@ import { Plan } from '../models/Plan.js';
 import { ReferralReward } from '../models/ReferralReward.js';
 import { getWalletByUserId } from './walletService.js';
 import { isTransactionSupported } from './planService.js';
+import { resolveDeploymentEnv } from '../config/validateEnv.js';
+import {
+  classifyFinancialRecordProvenance,
+  FINANCIAL_PROVENANCE,
+} from '../config/financialProvenance.js';
 
 export const REFERRAL_REWARD_MAP = Object.freeze({
   300: 100,
@@ -121,6 +126,45 @@ export const processReferralRewardForPlanPurchase = async ({ payment, session = 
     return null;
   }
 
+  const { nodeEnv, isProduction, isStaging, appEnv } = resolveDeploymentEnv(process.env);
+  const paymentProvenance = classifyFinancialRecordProvenance(payment, { kind: 'payment' });
+  if (
+    nodeEnv === 'production' &&
+    (paymentProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS ||
+      paymentProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+      paymentProvenance === FINANCIAL_PROVENANCE.MOCK)
+  ) {
+    return null;
+  }
+  const notesEnv = String(payment?.metadata?.notes?.environment || '').trim().toLowerCase();
+  const paymentIsTest = Boolean(
+    paymentProvenance === FINANCIAL_PROVENANCE.VERIFIED_SANDBOX ||
+      paymentProvenance === FINANCIAL_PROVENANCE.STAGING ||
+      paymentProvenance === FINANCIAL_PROVENANCE.MOCK ||
+      payment.isTest === true ||
+      payment.gateway === 'dev_simulation' ||
+      payment.gatewayMode === 'test' ||
+      payment.gatewayMode === 'dev_simulation' ||
+      payment.environment === 'staging' ||
+      payment.metadata?.isDevSimulation === true ||
+      payment.metadata?.isRazorpayTestMode === true ||
+      payment.metadata?.gatewayMode === 'test' ||
+      payment.metadata?.appEnv === 'staging' ||
+      notesEnv === 'development' ||
+      notesEnv === 'test'
+  );
+  if (isProduction && paymentIsTest) {
+    return null;
+  }
+  if (
+    isStaging &&
+    (paymentProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+      payment.gatewayMode === 'live' ||
+      payment.environment === 'production')
+  ) {
+    return null;
+  }
+
   // Short-circuit in disconnected unit test environments if User model is unstubbed
   if (mongoose.connection?.readyState !== 1 && User.findById === mongoose.Model.findById) {
     return null;
@@ -158,9 +202,15 @@ export const processReferralRewardForPlanPurchase = async ({ payment, session = 
     return null;
   }
 
-  // 5. Ensure referrer has a linked wallet
+  // 5. Ensure referrer has a linked wallet matching current environment isolation
   const referrerWallet = await getWalletByUserId(referrer._id);
   if (!referrerWallet) {
+    return null;
+  }
+  if (isProduction && (referrerWallet.isTest === true || referrerWallet.environment === 'staging')) {
+    return null;
+  }
+  if (isStaging && (referrerWallet.isTest !== true || referrerWallet.environment === 'production')) {
     return null;
   }
 
@@ -217,6 +267,8 @@ export const processReferralRewardForPlanPurchase = async ({ payment, session = 
       qualifyingPlan: payment.plan,
       status: 'PENDING',
       reference: rewardRef,
+      ...(paymentIsTest ? { isTest: true } : payment.isTest === false ? { isTest: false } : {}),
+      ...(isStaging || isProduction ? { environment: appEnv } : {}),
       metadata: {
         orderId: payment.orderId,
         paymentId: payment.paymentId,
@@ -289,6 +341,8 @@ export const processReferralRewardForPlanPurchase = async ({ payment, session = 
       reference: rewardRef,
       balanceBefore,
       balanceAfter,
+      ...(paymentIsTest ? { isTest: true } : referrerWallet?.isTest === false ? { isTest: false } : {}),
+      ...(isStaging || isProduction ? { environment: appEnv } : {}),
     };
 
     let ledgerTransaction = null;

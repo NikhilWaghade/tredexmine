@@ -34,6 +34,13 @@ const walletSchema = new mongoose.Schema(
       default: [],
       index: true,
     },
+    isTest: {
+      type: Boolean,
+    },
+    environment: {
+      type: String,
+      trim: true,
+    },
   },
   {
     timestamps: true,

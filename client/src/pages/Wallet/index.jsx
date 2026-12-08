@@ -87,12 +87,18 @@ export function WalletPage() {
   // Gateway config state
   const [gatewayConfig, setGatewayConfig] = useState({
     isConfigured: false,
+    financialOperationsEnabled: true,
+    unavailableReason: null,
+    unavailableMessage: null,
     keyId: '',
+    isSandbox: false,
   });
 
   // Bank transfer configuration & feature flag state
   const [bankTransferConfig, setBankTransferConfig] = useState({
     enabled: false,
+    manualWithdrawalEnabled: true,
+    financialOperationsEnabled: true,
     testMode: false,
     bankDetails: null,
     unavailableReason: null,
@@ -148,6 +154,52 @@ export function WalletPage() {
   const hasLoadedOnceRef = useRef(false);
   const hasInitializedMethodRef = useRef(false);
   const hasUserSelectedMethodRef = useRef(false);
+  const depositLockRef = useRef(false);
+  const depositAttemptRef = useRef({ key: null, signature: null });
+
+  const DEPOSIT_ATTEMPT_STORAGE_KEY = 'minetrades_active_deposit_attempt';
+
+  const getOrCreateDepositIdempotencyKey = useCallback((provider, amountNum) => {
+    const signature = `${provider}:${amountNum}`;
+    if (
+      depositAttemptRef.current.key &&
+      depositAttemptRef.current.signature === signature
+    ) {
+      return depositAttemptRef.current.key;
+    }
+    try {
+      const saved = sessionStorage.getItem(DEPOSIT_ATTEMPT_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.key && parsed?.signature === signature) {
+          depositAttemptRef.current = { key: parsed.key, signature };
+          return parsed.key;
+        }
+      }
+    } catch {
+      // Ignore storage access errors in restricted browsers
+    }
+    const nextKey = `dep_intent_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+    depositAttemptRef.current = { key: nextKey, signature };
+    try {
+      sessionStorage.setItem(
+        DEPOSIT_ATTEMPT_STORAGE_KEY,
+        JSON.stringify({ key: nextKey, signature })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+    return nextKey;
+  }, []);
+
+  const resetDepositAttempt = useCallback(() => {
+    depositAttemptRef.current = { key: null, signature: null };
+    try {
+      sessionStorage.removeItem(DEPOSIT_ATTEMPT_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
 
   useEffect(() => {
     contextWalletRef.current = contextWallet;
@@ -217,9 +269,18 @@ export function WalletPage() {
 
       if (configRes.status === 'fulfilled') {
         const cfg = configRes.value?.data || configRes.value || {};
+        const resolvedKeyId = cfg.keyId || '';
+        const resolvedIsSandbox =
+          typeof cfg.isSandbox === 'boolean'
+            ? cfg.isSandbox
+            : resolvedKeyId.startsWith('rzp_test_');
         setGatewayConfig({
           isConfigured: Boolean(cfg.isConfigured),
-          keyId: cfg.keyId || '',
+          financialOperationsEnabled: cfg.financialOperationsEnabled !== false,
+          unavailableReason: cfg.unavailableReason || null,
+          unavailableMessage: cfg.unavailableMessage || null,
+          keyId: resolvedKeyId,
+          isSandbox: resolvedIsSandbox,
         });
       }
 
@@ -231,6 +292,8 @@ export function WalletPage() {
         setBankConfigError(null);
         setBankTransferConfig({
           enabled: resolvedEnabled,
+          manualWithdrawalEnabled: bData.manualWithdrawalEnabled !== false,
+          financialOperationsEnabled: bData.financialOperationsEnabled !== false,
           testMode: resolvedTestMode,
           bankDetails: resolvedBankDetails,
           unavailableReason: bData.unavailableReason || null,
@@ -396,35 +459,72 @@ export function WalletPage() {
   // Handle Deposit Submission
   const handleDepositSubmit = async (e) => {
     e.preventDefault();
+    if (depositLockRef.current || depositSubmitting) {
+      return;
+    }
     setFeedback(null);
 
     const amountNum = Number(depositAmount);
-    if (!amountNum || amountNum < 100 || amountNum > 500000) {
+    if (
+      !amountNum ||
+      !Number.isFinite(amountNum) ||
+      amountNum < 100 ||
+      amountNum > 500000 ||
+      Math.abs(Math.round(amountNum * 100) - amountNum * 100) > 1e-6
+    ) {
       setFeedback({
         type: 'error',
-        message: 'Deposit amount must be between ₹100 and ₹500,000',
+        message: 'Deposit amount must be between ₹100 and ₹500,000 (up to 2 decimal places)',
       });
       return;
     }
 
     const effectiveProvider = isDevSimulationAvailable ? depositProvider : 'razorpay';
+    const idempotencyKey = getOrCreateDepositIdempotencyKey(effectiveProvider, amountNum);
 
+    const releaseDepositLock = () => {
+      depositLockRef.current = false;
+      setDepositSubmitting(false);
+    };
+
+    depositLockRef.current = true;
     setDepositSubmitting(true);
-    try {
-      const idempotencyKey = `dep_intent_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    let keepSubmittingWhileModalOpen = false;
 
-      // 1. Create deposit intent
+    try {
+      // 1. Create or replay deposit intent (server-authoritative idempotency)
       const intentRes = await walletService.createDepositIntent({
         amount: amountNum,
         provider: effectiveProvider,
         idempotencyKey,
       });
 
-      if (!intentRes.success) {
+      if (!intentRes.success || !intentRes.data) {
         throw new Error(intentRes.message || 'Failed to initiate deposit intent');
       }
 
       const intentData = intentRes.data;
+
+      if (intentData.status === 'completed' || intentData.status === 'COMPLETED') {
+        resetDepositAttempt();
+        setFeedback({
+          type: 'success',
+          message: `Deposit of ${formatINR(intentData.amount ?? amountNum)} has already been verified and credited. Reference: ${intentData.depositReference}`,
+        });
+        await refreshWallet();
+        await loadWalletDetails();
+        setActiveTab('overview');
+        return;
+      }
+
+      if (intentData.status === 'cancelled' || intentData.status === 'failed') {
+        resetDepositAttempt();
+        setFeedback({
+          type: 'error',
+          message: `Previous deposit attempt (${intentData.depositReference}) was ${intentData.status}. Please submit again to start a fresh deposit.`,
+        });
+        return;
+      }
 
       // 2. In Development / Mock mode, complete server-side verification using secure mock token
       if (effectiveProvider === 'mock' && isDevSimulationAvailable) {
@@ -434,6 +534,7 @@ export function WalletPage() {
           signature: intentData.mockSignature,
         });
 
+        resetDepositAttempt();
         if (verifyRes.success) {
           setFeedback({
             type: 'success',
@@ -459,12 +560,14 @@ export function WalletPage() {
           throw new Error('Unable to load payment gateway checkout script. Please check your network connection.');
         }
 
+        let checkoutSettled = false;
+
         const options = {
           key: keyId,
-          amount: Math.round(amountNum * 100),
-          currency: 'INR',
+          amount: Math.round(Number(intentData.amount ?? amountNum) * 100),
+          currency: intentData.currency || 'INR',
           name: 'Minetrades',
-          description: `Wallet Deposit${isDevSimulationAvailable ? ' (Test Mode)' : ''} - Ref: ${intentData.depositReference}`,
+          description: `Wallet Deposit${gatewayConfig.isSandbox ? ' (Test Mode)' : ''} - Ref: ${intentData.depositReference}`,
           order_id: intentData.orderId,
           prefill: {
             name: user?.name || '',
@@ -474,6 +577,8 @@ export function WalletPage() {
             color: '#7A56D6',
           },
           handler: async (response) => {
+            checkoutSettled = true;
+            depositLockRef.current = true;
             setDepositSubmitting(true);
             try {
               const verifyRes = await walletService.verifyDeposit({
@@ -483,6 +588,7 @@ export function WalletPage() {
                 signature: response.razorpay_signature,
               });
 
+              resetDepositAttempt();
               if (verifyRes.success) {
                 setFeedback({
                   type: 'success',
@@ -495,44 +601,79 @@ export function WalletPage() {
                 throw new Error(verifyRes.message || 'Deposit verification failed');
               }
             } catch (verifyErr) {
+              const verifyStatus = verifyErr.response?.status;
+              if (verifyStatus && verifyStatus >= 400 && verifyStatus < 500 && verifyStatus !== 408 && verifyStatus !== 429) {
+                resetDepositAttempt();
+              }
               setFeedback({
                 type: 'error',
                 message: verifyErr.response?.data?.message || verifyErr.message || 'Deposit verification failed',
               });
             } finally {
-              setDepositSubmitting(false);
+              releaseDepositLock();
             }
           },
           modal: {
-            ondismiss: () => {
-              setDepositSubmitting(false);
+            ondismiss: async () => {
+              if (checkoutSettled) return;
+              checkoutSettled = true;
+              try {
+                await walletService.cancelDepositIntent(intentData.depositReference, {
+                  outcome: 'cancelled',
+                  reason: 'User dismissed Razorpay checkout modal',
+                });
+              } catch {
+                // Best-effort cancellation notification; backend state remains authoritative
+              }
+              resetDepositAttempt();
               setFeedback({
                 type: 'error',
                 message: 'Deposit checkout was cancelled.',
               });
+              releaseDepositLock();
+              await loadWalletDetails();
             },
           },
         };
 
         const rzpInstance = new window.Razorpay(options);
-        rzpInstance.on('payment.failed', (resp) => {
-          setDepositSubmitting(false);
+        rzpInstance.on('payment.failed', async (resp) => {
+          if (checkoutSettled) return;
+          checkoutSettled = true;
           const reason = resp.error?.description || resp.error?.reason || 'Payment was declined by payment gateway';
+          try {
+            await walletService.cancelDepositIntent(intentData.depositReference, {
+              outcome: 'failed',
+              reason,
+            });
+          } catch {
+            // Best-effort failure notification; backend state remains authoritative
+          }
+          resetDepositAttempt();
           setFeedback({
             type: 'error',
             message: `Deposit failed: ${reason}`,
           });
+          releaseDepositLock();
+          await loadWalletDetails();
         });
+
         rzpInstance.open();
-        return;
+        keepSubmittingWhileModalOpen = true;
       }
     } catch (err) {
+      const status = err.response?.status;
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        resetDepositAttempt();
+      }
       setFeedback({
         type: 'error',
         message: err.response?.data?.message || err.message || 'Deposit failed. Please try again.',
       });
     } finally {
-      setDepositSubmitting(false);
+      if (!keepSubmittingWhileModalOpen) {
+        releaseDepositLock();
+      }
     }
   };
 
@@ -876,13 +1017,14 @@ export function WalletPage() {
 
         {/* TAB 1: OVERVIEW */}
         {activeTab === 'overview' && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-            <div className="lg:col-span-2 space-y-6">
+          <div className="space-y-6">
               {/* Quick Actions Card */}
               <Card className="p-6">
                 <h3 className="text-lg font-bold text-white mb-2">Wallet Action Center</h3>
                 <p className="text-sm text-gray-400 mb-6">
-                  Add testing funds to your balance or reserve available funds for withdrawal.
+                  {isDevSimulationAvailable
+                    ? 'Add testing funds to your balance or reserve available funds for withdrawal.'
+                    : 'Manage wallet deposits or reserve available funds for withdrawal.'}
                 </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -902,7 +1044,9 @@ export function WalletPage() {
                     </div>
                     <h4 className="font-bold text-white text-base">Deposit Funds</h4>
                     <p className="text-xs text-gray-400 mt-1">
-                      Add simulated development funds or initiate a gateway checkout order.
+                      {isDevSimulationAvailable
+                        ? 'Add simulated development funds or initiate a gateway checkout order.'
+                        : 'Initiate an online payment or manual bank transfer deposit.'}
                     </p>
                   </div>
 
@@ -973,36 +1117,6 @@ export function WalletPage() {
                   </div>
                 )}
               </Card>
-            </div>
-
-            {/* Right Safety & Policy Sidebar */}
-            <div className="space-y-6">
-              <Card className="p-6 bg-gradient-to-b from-purple-950/20 to-black/60 border-purple-900/40">
-                <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase tracking-wider mb-3">
-                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                  </svg>
-                  <span>Development Milestone</span>
-                </div>
-                <p className="text-xs text-gray-300 leading-relaxed mb-4">
-                  This environment is configured exclusively for <strong>development and integration testing</strong>.
-                </p>
-                <ul className="text-xs text-gray-400 space-y-2">
-                  <li className="flex items-start gap-2">
-                    <span className="text-emerald-400">✓</span>
-                    <span>Multi-document balance reservation and race-condition prevention enabled.</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <span className="text-emerald-400">✓</span>
-                    <span>Live money collection & automated profit payments permanently disabled.</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <span className="text-emerald-400">✓</span>
-                    <span>All test credits and withdrawals clearly labelled in audit ledger.</span>
-                  </li>
-                </ul>
-              </Card>
-            </div>
           </div>
         )}
 
@@ -1324,16 +1438,27 @@ export function WalletPage() {
                   </div>
                 )}
 
-                {/* In Production: Show Payment Gateway status banner when unconfigured */}
+                {/* In Production: Show Payment Gateway or Financial Operations Pause banner */}
                 {!isDevSimulationAvailable && !gatewayConfig.isConfigured && (
                   <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-600/50 text-amber-300 text-xs mb-6 flex items-center gap-3">
                     <span className="text-xl">⚠</span>
                     <div>
-                      <span className="font-bold text-white">Payment Gateway Offline: </span>
-                      Online deposit gateway is currently undergoing scheduled configuration.{' '}
-                      {bankTransferConfig.enabled && bankTransferConfig.bankDetails
-                        ? 'Please contact support or use Bank Transfer.'
-                        : 'Please contact support for assistance.'}
+                      <span className="font-bold text-white">
+                        {gatewayConfig.financialOperationsEnabled === false
+                          ? 'Financial Operations Paused: '
+                          : 'Payment Gateway Offline: '}
+                      </span>
+                      {gatewayConfig.financialOperationsEnabled === false
+                        ? gatewayConfig.unavailableMessage ||
+                          'Financial operations are currently paused pending operational activation.'
+                        : (
+                          <>
+                            Online deposit gateway is currently undergoing scheduled configuration.{' '}
+                            {bankTransferConfig.enabled && bankTransferConfig.bankDetails
+                              ? 'Please contact support or use Bank Transfer.'
+                              : 'Please contact support for assistance.'}
+                          </>
+                        )}
                     </div>
                   </div>
                 )}
@@ -1435,8 +1560,20 @@ export function WalletPage() {
                             />
                             <span className="text-xs font-bold">Razorpay Gateway</span>
                           </div>
-                          <span className="text-[10px] bg-zinc-800 text-zinc-400 px-2 py-0.5 rounded-full">
-                            Test Gateway
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full border ${
+                              !gatewayConfig.isConfigured
+                                ? 'bg-amber-950/80 text-amber-300 border-amber-800/60'
+                                : gatewayConfig.isSandbox
+                                  ? 'bg-zinc-800 text-zinc-300 border-zinc-700'
+                                  : 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60'
+                            }`}
+                          >
+                            {!gatewayConfig.isConfigured
+                              ? 'Offline'
+                              : gatewayConfig.isSandbox
+                                ? 'Test Gateway'
+                                : 'Live Gateway'}
                           </span>
                         </label>
                       </div>
@@ -1449,8 +1586,20 @@ export function WalletPage() {
                           Payment Provider: Razorpay Secure Gateway
                         </span>
                       </div>
-                      <span className="text-[10px] bg-purple-950/80 text-purple-300 border border-purple-800/60 px-2 py-0.5 rounded-full font-bold">
-                        {gatewayConfig.isConfigured ? 'Online' : 'Offline'}
+                      <span
+                        className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
+                          !gatewayConfig.isConfigured
+                            ? 'bg-amber-950/80 text-amber-300 border-amber-800/60'
+                            : gatewayConfig.isSandbox
+                              ? 'bg-amber-950/80 text-amber-300 border-amber-800/60'
+                              : 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60'
+                        }`}
+                      >
+                        {!gatewayConfig.isConfigured
+                          ? 'Offline'
+                          : gatewayConfig.isSandbox
+                            ? 'Test Gateway'
+                            : 'Live Gateway'}
                       </span>
                     </div>
                   )}
@@ -1460,7 +1609,11 @@ export function WalletPage() {
                     type="submit"
                     variant="primary"
                     size="lg"
-                    disabled={depositSubmitting || (!isDevSimulationAvailable && !gatewayConfig.isConfigured)}
+                    disabled={
+                      depositSubmitting ||
+                      gatewayConfig.financialOperationsEnabled === false ||
+                      (!isDevSimulationAvailable && !gatewayConfig.isConfigured)
+                    }
                     className="w-full text-base font-bold shadow-lg shadow-[#7A56D6]/30"
                   >
                     {depositSubmitting ? (
@@ -1495,9 +1648,33 @@ export function WalletPage() {
                 Funds are reserved from your available balance immediately upon request acceptance.
               </p>
 
+              {(gatewayConfig.financialOperationsEnabled === false ||
+                bankTransferConfig.financialOperationsEnabled === false ||
+                !bankTransferConfig.manualWithdrawalEnabled) && (
+                <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-600/50 text-amber-300 text-xs mb-6 flex items-center gap-3">
+                  <span className="text-xl">⚠</span>
+                  <div>
+                    <span className="font-bold text-white">Withdrawals Unavailable: </span>
+                    {gatewayConfig.financialOperationsEnabled === false ||
+                    bankTransferConfig.financialOperationsEnabled === false
+                      ? gatewayConfig.unavailableMessage ||
+                        bankTransferConfig.unavailableMessage ||
+                        'Financial operations are currently paused pending operational activation.'
+                      : 'New withdrawal requests are currently disabled by platform configuration. Any existing pending withdrawals can still be cancelled from your history tab.'}
+                  </div>
+                </div>
+              )}
+
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  if (
+                    gatewayConfig.financialOperationsEnabled === false ||
+                    bankTransferConfig.financialOperationsEnabled === false ||
+                    !bankTransferConfig.manualWithdrawalEnabled
+                  ) {
+                    return;
+                  }
                   if (validateWithdrawForm()) {
                     setConfirmWithdrawModal(true);
                   }
@@ -1769,10 +1946,22 @@ export function WalletPage() {
                   type="submit"
                   variant="primary"
                   size="lg"
-                  disabled={withdrawSubmitting || balance < 100 || Number(withdrawAmount) > balance}
+                  disabled={
+                    withdrawSubmitting ||
+                    balance < 100 ||
+                    Number(withdrawAmount) > balance ||
+                    gatewayConfig.financialOperationsEnabled === false ||
+                    bankTransferConfig.financialOperationsEnabled === false ||
+                    !bankTransferConfig.manualWithdrawalEnabled
+                  }
                   className="w-full text-base font-bold shadow-lg shadow-[#7A56D6]/30"
                 >
-                  Review & Submit Withdrawal
+                  {gatewayConfig.financialOperationsEnabled === false ||
+                  bankTransferConfig.financialOperationsEnabled === false
+                    ? 'Withdrawals Paused'
+                    : !bankTransferConfig.manualWithdrawalEnabled
+                      ? 'Withdrawals Disabled'
+                      : 'Review & Submit Withdrawal'}
                 </Button>
               </form>
             </Card>

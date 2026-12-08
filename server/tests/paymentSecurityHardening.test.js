@@ -26,6 +26,7 @@ import { Transaction } from '../src/models/Transaction.js';
 import { WebhookEvent } from '../src/models/WebhookEvent.js';
 import { AuditLog } from '../src/models/AuditLog.js';
 import { generateAccessToken } from '../src/utils/tokenService.js';
+import { setRazorpayInstance } from '../src/config/razorpay.js';
 
 describe('Targeted Payment Security Hardening Tests', () => {
   let server;
@@ -147,6 +148,7 @@ describe('Targeted Payment Security Hardening Tests', () => {
     AuditLog.create = origAuditLogCreate;
 
     process.env = origEnvSnapshot;
+    setRazorpayInstance(null);
     await new Promise((resolve) => server.close(resolve));
   });
 
@@ -172,6 +174,29 @@ describe('Targeted Payment Security Hardening Tests', () => {
     transactions = [];
     webhookEvents.clear();
     auditLogs = [];
+
+    setRazorpayInstance({
+      orders: {
+        fetch: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          return {
+            id: orderId,
+            amount: dep ? Math.round(dep.amount * 100) : 100000,
+            currency: dep?.currency || 'INR',
+            status: 'created',
+          };
+        },
+        fetchPayments: async () => ({ entity: 'collection', count: 0, items: [] }),
+      },
+      payments: {
+        fetch: async (paymentId) => ({
+          id: paymentId,
+          status: 'created',
+          captured: false,
+          amount_refunded: 0,
+        }),
+      },
+    });
 
     users.set(String(userId), { _id: userId, name: 'Test Miner', email: 'miner@test.com', role: 'user', isActive: true });
     users.set(String(adminId), { _id: adminId, name: 'Test Admin', email: 'admin@test.com', role: 'admin', isActive: true });

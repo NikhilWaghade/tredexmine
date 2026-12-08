@@ -50,6 +50,13 @@ const transactionSchema = new mongoose.Schema(
     balanceAfter: {
       type: Number,
     },
+    isTest: {
+      type: Boolean,
+    },
+    environment: {
+      type: String,
+      trim: true,
+    },
   },
   {
     timestamps: true,

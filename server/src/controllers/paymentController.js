@@ -22,6 +22,8 @@ export const createOrder = async (req, res, next) => {
   try {
     const { planId } = req.body;
     const userId = req.user._id;
+    const idempotencyKey =
+      req.body?.idempotencyKey ?? req.headers['idempotency-key'] ?? req.headers['x-idempotency-key'];
 
     if (!planId) {
       return res.status(400).json({
@@ -30,7 +32,7 @@ export const createOrder = async (req, res, next) => {
       });
     }
 
-    const orderData = await paymentService.createPaymentOrder(userId, planId);
+    const orderData = await paymentService.createPaymentOrder(userId, planId, { idempotencyKey });
 
     return res.status(201).json({
       success: true,

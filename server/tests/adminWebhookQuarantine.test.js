@@ -13,6 +13,7 @@ import { WebhookEvent } from '../src/models/WebhookEvent.js';
 import { Withdrawal } from '../src/models/Withdrawal.js';
 import { AuditLog } from '../src/models/AuditLog.js';
 import { generateAccessToken } from '../src/utils/tokenService.js';
+import { setRazorpayInstance } from '../src/config/razorpay.js';
 
 describe('MAT-28 — Secure Admin Webhook Quarantine Management Tests', () => {
   let server;
@@ -108,6 +109,7 @@ describe('MAT-28 — Secure Admin Webhook Quarantine Management Tests', () => {
   });
 
   after(async () => {
+    setRazorpayInstance(null);
     await new Promise((resolve) => server.close(resolve));
   });
 
@@ -499,6 +501,59 @@ describe('MAT-28 — Secure Admin Webhook Quarantine Management Tests', () => {
     Payment.findOne = () => ({
       populate: () => Promise.resolve(null),
       then: (resolve) => resolve(null),
+    });
+
+    setRazorpayInstance({
+      orders: {
+        fetch: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          return {
+            id: orderId,
+            amount: dep ? Math.round(dep.amount * 100) : 50000,
+            currency: dep?.currency || 'INR',
+            status: 'paid',
+          };
+        },
+        fetchPayments: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          if (!dep) return { entity: 'collection', count: 0, items: [] };
+          const matchingEvt = Array.from(webhookEvents.values()).find((e) => e.orderId === orderId);
+          return {
+            entity: 'collection',
+            count: 1,
+            items: [
+              {
+                id: matchingEvt?.paymentId || `pay_rec_${orderId}`,
+                order_id: orderId,
+                amount: Math.round(dep.amount * 100),
+                currency: dep.currency || 'INR',
+                notes: { userId: String(dep.user) },
+                status: 'captured',
+                captured: true,
+                amount_refunded: 0,
+              },
+            ],
+          };
+        },
+      },
+      payments: {
+        fetch: async (paymentId) => {
+          const matchingEvt = Array.from(webhookEvents.values()).find((e) => e.paymentId === paymentId);
+          const dep = matchingEvt
+            ? Array.from(deposits.values()).find((d) => d.orderId === matchingEvt.orderId)
+            : Array.from(deposits.values())[0];
+          return {
+            id: paymentId,
+            order_id: dep?.orderId || matchingEvt?.orderId || '',
+            amount: dep ? Math.round(dep.amount * 100) : 50000,
+            currency: dep?.currency || 'INR',
+            notes: { userId: String(dep?.user || targetUserId) },
+            status: 'captured',
+            captured: true,
+            amount_refunded: 0,
+          };
+        },
+      },
     });
   });
 

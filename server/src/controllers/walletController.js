@@ -4,6 +4,7 @@ import {
   getTransactionsByUserId,
   createDepositIntent,
   verifyDeposit,
+  cancelDepositIntent,
   reconcileDepositRecord,
   reconcileWithdrawalRefund,
   getDepositsByUserId,
@@ -86,7 +87,9 @@ export const getTransactions = async (req, res, next) => {
 export const createDepositIntentController = async (req, res, next) => {
   try {
     const userId = req.user._id;
-    const { amount, provider, idempotencyKey } = req.body;
+    const { amount, provider } = req.body;
+    const idempotencyKey =
+      req.body?.idempotencyKey ?? req.headers['idempotency-key'] ?? req.headers['x-idempotency-key'];
 
     const result = await createDepositIntent(userId, {
       amount,
@@ -124,6 +127,33 @@ export const verifyDepositController = async (req, res, next) => {
       orderId,
       paymentId,
       signature,
+    });
+
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+};
+
+/**
+ * Cancel or mark an eligible user deposit intent as cancelled/failed
+ * @route POST /api/v1/wallet/deposit/:depositReference/cancel
+ */
+export const cancelDepositController = async (req, res, next) => {
+  try {
+    const userId = req.user._id;
+    const { depositReference } = req.params;
+    const { outcome, reason } = req.body || {};
+
+    const result = await cancelDepositIntent(userId, depositReference, {
+      outcome,
+      reason,
     });
 
     return res.status(200).json(result);
@@ -385,7 +415,9 @@ export const updateWithdrawalStatusAdminController = async (req, res, next) => {
 export const reconcileDepositAdminController = async (req, res, next) => {
   try {
     const { depositReference } = req.params;
-    const result = await reconcileDepositRecord(depositReference);
+    const adminId = req.user?._id || null;
+    const ipAddress = req.ip || req.connection?.remoteAddress || req.headers['x-forwarded-for'] || '';
+    const result = await reconcileDepositRecord(depositReference, { adminId, ipAddress });
     return res.status(200).json({
       success: true,
       message: result.message,
@@ -771,6 +803,7 @@ export default {
   getTransactions,
   createDepositIntentController,
   verifyDepositController,
+  cancelDepositController,
   reconcileDepositAdminController,
   reconcileWithdrawalAdminController,
   getDepositsController,

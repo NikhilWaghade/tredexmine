@@ -4,6 +4,7 @@ import {
   getTransactions,
   createDepositIntentController,
   verifyDepositController,
+  cancelDepositController,
   getDepositsController,
   createWithdrawalController,
   cancelWithdrawalController,
@@ -32,6 +33,7 @@ import { protect, authorize } from '../middleware/index.js';
 import {
   validateDepositIntent,
   validateDepositVerify,
+  validateDepositCancel,
   validateWithdrawalRequest,
   validateAdminRejectWithdrawal,
 } from '../validators/index.js';
@@ -97,6 +99,7 @@ router.get('/bank-transfer/config', getBankTransferConfigController);
 // Deposit endpoints
 router.post('/deposit/intent', financialLimiter, validateDepositIntent, createDepositIntentController);
 router.post('/deposit/verify', financialLimiter, validateDepositVerify, verifyDepositController);
+router.post('/deposit/:depositReference/cancel', financialLimiter, validateDepositCancel, cancelDepositController);
 router.post('/deposit/bank-transfer', financialLimiter, submitBankDepositController);
 router.get('/deposits', getDepositsController);
 

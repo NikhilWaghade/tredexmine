@@ -6,7 +6,16 @@ import { Payment } from '../models/Payment.js';
 import { Deposit } from '../models/Deposit.js';
 import { Transaction } from '../models/Transaction.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
-import { processDepositCredit, reconcileDepositRecord } from './walletService.js';
+import { ReferralReward } from '../models/ReferralReward.js';
+import { Wallet } from '../models/Wallet.js';
+import {
+  processDepositCredit,
+  reconcileDepositRecord,
+  isTestDepositRecord,
+  safeUpdateDepositMetadata,
+  persistAuditLog,
+} from './walletService.js';
+import { dispatchQuarantineAlert } from '../utils/financialAlertService.js';
 import { calculateDailyEarning } from '../utils/planCalculations.js';
 import {
   processReferralRewardForPlanPurchase,
@@ -15,9 +24,134 @@ import {
 import {
   getRazorpayInstance,
   isRazorpayConfigured,
+  getRazorpayKeyMode,
+  isRazorpayTestMode,
   verifyPaymentSignature,
   verifyWebhookSignature,
+  verifyRazorpayCapturedPaymentEvidence,
+  resolveCapturedPaymentForRazorpayOrder,
+  runGatewayWithTimeout,
 } from '../config/razorpay.js';
+import { isIntegrityIndexesReady } from '../config/db.js';
+import {
+  resolveDeploymentEnv,
+  isFinancialOperationsEnabled,
+} from '../config/validateEnv.js';
+import {
+  classifyFinancialRecordProvenance,
+  FINANCIAL_PROVENANCE,
+} from '../config/financialProvenance.js';
+
+/**
+ * Identify whether a Payment record carries test, simulation, or staging provenance.
+ */
+export const isTestPaymentRecord = (record) => {
+  if (!record) return false;
+  const provenance = classifyFinancialRecordProvenance(record, { kind: 'payment' });
+  if (
+    provenance === FINANCIAL_PROVENANCE.MOCK ||
+    provenance === FINANCIAL_PROVENANCE.STAGING ||
+    provenance === FINANCIAL_PROVENANCE.VERIFIED_SANDBOX
+  ) {
+    return true;
+  }
+  const notesEnv = String(record?.metadata?.notes?.environment || '').trim().toLowerCase();
+  return Boolean(
+    record.isTest === true ||
+      record.gateway === 'dev_simulation' ||
+      record.gatewayMode === 'test' ||
+      record.gatewayMode === 'dev_simulation' ||
+      record.environment === 'staging' ||
+      record.metadata?.isDevSimulation === true ||
+      record.metadata?.isRazorpayTestMode === true ||
+      record.metadata?.gatewayMode === 'test' ||
+      record.metadata?.appEnv === 'staging' ||
+      notesEnv === 'development' ||
+      notesEnv === 'test'
+  );
+};
+
+/**
+ * Enforce environment boundary for plan Payment records before activation or verification.
+ */
+const assertPaymentRecordEnvironmentCompatible = (record) => {
+  if (!record) return;
+  const { nodeEnv, isProduction, isStaging, razorpayTestModeAllowed } =
+    resolveDeploymentEnv(process.env);
+  const provenance = classifyFinancialRecordProvenance(record, { kind: 'payment' });
+
+  if (
+    nodeEnv === 'production' &&
+    (provenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+      provenance === FINANCIAL_PROVENANCE.AMBIGUOUS)
+  ) {
+    const error = new Error(
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+        ? 'Payment record contains contradictory environment provenance and cannot be processed'
+        : 'Payment record lacks verified environment provenance and cannot be processed'
+    );
+    error.statusCode = 403;
+    error.code =
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+        ? 'ERR_PROVENANCE_CONTRADICTORY'
+        : 'ERR_PROVENANCE_AMBIGUOUS';
+    throw error;
+  }
+
+  if (
+    isStaging &&
+    (provenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+      record.gatewayMode === 'live' ||
+      record.environment === 'production')
+  ) {
+    const error = new Error('Live payment records cannot be processed in staging');
+    error.statusCode = 403;
+    error.code = 'ERR_STAGING_LIVE_RECORD_BLOCKED';
+    throw error;
+  }
+
+  const isTestRecord = isTestPaymentRecord(record);
+  if (!isTestRecord) return;
+
+  if (
+    (record.gateway === 'dev_simulation' ||
+      record.metadata?.isDevSimulation === true ||
+      provenance === FINANCIAL_PROVENANCE.MOCK) &&
+    nodeEnv === 'production'
+  ) {
+    const error = new Error('Development simulated payments are blocked in production and staging');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  if (isProduction) {
+    const error = new Error('Test or simulated payments cannot be activated in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  if (isStaging) {
+    const isGenuineStagingRazorpay =
+      razorpayTestModeAllowed &&
+      isRazorpayTestMode(process.env) &&
+      (!record.gateway || record.gateway === 'razorpay') &&
+      record.gatewayMode !== 'live' &&
+      record.environment !== 'production' &&
+      provenance !== FINANCIAL_PROVENANCE.MOCK &&
+      provenance !== FINANCIAL_PROVENANCE.CONTRADICTORY;
+
+    if (!isGenuineStagingRazorpay) {
+      const error = new Error(
+        'Test or simulated payments are not authorized in this staging deployment'
+      );
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+  }
+};
 
 /**
  * Payment Service - Secure Server-Side Razorpay UPI Integration
@@ -31,11 +165,85 @@ import {
  * @param {string|mongoose.Types.ObjectId} planId - MongoDB Plan ID
  * @returns {Promise<Object>} Gateway order details and public configuration
  */
-export const createPaymentOrder = async (userId, planId) => {
-  // 1. Enforce gateway configuration gating before any processing or DB mutations
+const assertUniquePaymentIdAcrossEntities = async (paymentId, currentPaymentId = null) => {
+  const normalized = paymentId ? String(paymentId).trim() : '';
+  if (!normalized) return;
+
+  const conflictPayment = await Payment.findOne({
+    paymentId: normalized,
+    ...(currentPaymentId ? { _id: { $ne: currentPaymentId } } : {}),
+  });
+  if (
+    conflictPayment &&
+    conflictPayment._id &&
+    (!currentPaymentId || String(conflictPayment._id) !== String(currentPaymentId))
+  ) {
+    const err = new Error(
+      `Duplicate payment ID ${normalized}: already linked to another payment order`
+    );
+    err.statusCode = 409;
+    err.code = 'ERR_DUPLICATE_PAYMENT_ID';
+    throw err;
+  }
+
+  const canQueryDepositModel =
+    typeof Deposit.findOne === 'function' &&
+    (mongoose.connection?.readyState === 1 || Deposit.findOne !== mongoose.Model.findOne);
+
+  if (canQueryDepositModel) {
+    const conflictDeposit = await Deposit.findOne({ paymentId: normalized });
+    if (conflictDeposit && conflictDeposit._id) {
+      const err = new Error(
+        `Duplicate payment ID ${normalized}: already linked to deposit ${conflictDeposit.depositReference}`
+      );
+      err.statusCode = 409;
+      err.code = 'ERR_DUPLICATE_PAYMENT_ID';
+      throw err;
+    }
+  }
+};
+
+export const createPaymentOrder = async (userId, planId, options = {}) => {
+  // 0. Fail-closed DB integrity index and global financial operations gate
+  if (!isIntegrityIndexesReady()) {
+    const error = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw error;
+  }
+  if (!isFinancialOperationsEnabled()) {
+    const error = new Error(
+      'Financial operations are currently paused pending operational activation.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_FINANCIAL_OPERATIONS_DISABLED';
+    throw error;
+  }
+
+  // 1. Enforce gateway configuration gating and environment-key isolation before any DB mutations
   if (!isRazorpayConfigured()) {
     const error = new Error('Payment gateway is currently unconfigured or disabled');
     error.statusCode = 503;
+    throw error;
+  }
+
+  const { appEnv, isProduction, isStaging, razorpayTestModeAllowed } =
+    resolveDeploymentEnv(process.env);
+  const razorpayKeyMode = getRazorpayKeyMode(process.env);
+  if (isProduction && razorpayKeyMode === 'test') {
+    const error = new Error('Razorpay Test Mode credentials are not permitted in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+  if (isStaging && (!razorpayTestModeAllowed || razorpayKeyMode !== 'test')) {
+    const error = new Error(
+      'Staging plan payments require RAZORPAY_TEST_MODE_ALLOWED=true and valid rzp_test_ credentials'
+    );
+    error.statusCode = 403;
+    error.code = 'ERR_STAGING_TEST_MODE_REQUIRED';
     throw error;
   }
 
@@ -46,11 +254,27 @@ export const createPaymentOrder = async (userId, planId) => {
     throw error;
   }
 
-  // 2. Validate plan ID format
+  // 2. Validate plan ID format and optional idempotencyKey
   if (!mongoose.Types.ObjectId.isValid(planId)) {
     const error = new Error('Invalid plan ID format');
     error.statusCode = 400;
     throw error;
+  }
+
+  const rawIdempotencyKey = options?.idempotencyKey;
+  let trimmedIdempotencyKey = null;
+  if (rawIdempotencyKey !== undefined && rawIdempotencyKey !== null && rawIdempotencyKey !== '') {
+    if (typeof rawIdempotencyKey !== 'string' || !rawIdempotencyKey.trim()) {
+      const error = new Error('Idempotency key must be a non-empty string');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (rawIdempotencyKey.trim().length > 255) {
+      const error = new Error('Idempotency key cannot exceed 255 characters');
+      error.statusCode = 400;
+      throw error;
+    }
+    trimmedIdempotencyKey = rawIdempotencyKey.trim();
   }
 
   // 3. Fetch authoritative active plan from MongoDB (never trust client-supplied amounts)
@@ -61,58 +285,16 @@ export const createPaymentOrder = async (userId, planId) => {
     throw error;
   }
 
-  // 4. Convert INR price to paise accurately (1 INR = 100 paise)
-  const amountInPaise = Math.round(plan.price * 100);
-  const receipt = `rcpt_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const keyId =
+    isRazorpayConfigured() && process.env.RAZORPAY_KEY_ID ? String(process.env.RAZORPAY_KEY_ID).trim() : '';
 
-  // 5. Create gateway order via Razorpay API
-  let gatewayOrderId;
-  try {
-    const rzpOrder = await razorpay.orders.create({
-      amount: amountInPaise,
-      currency: 'INR',
-      receipt,
-      notes: {
-        userId: userId.toString(),
-        planId: plan._id.toString(),
-        planName: plan.name,
-      },
-    });
-    gatewayOrderId = rzpOrder.id;
-  } catch (gatewayError) {
-    console.error('[PaymentService] Razorpay order creation failed:', gatewayError.message);
-    const error = new Error(`Payment gateway order creation failed: ${gatewayError.message}`);
-    error.statusCode = 502;
-    throw error;
-  }
-
-  // 6. Persist payment audit record with status 'created' ONLY after successful gateway order creation
-  const payment = await Payment.create({
-    user: userId,
-    plan: plan._id,
-    gateway: 'razorpay',
-    orderId: gatewayOrderId,
-    amount: plan.price,
-    amountInPaise,
-    currency: 'INR',
-    receipt,
-    status: 'created',
-    paymentMethod: 'upi',
-    metadata: {
-      notes: {
-        userId: userId.toString(),
-        planId: plan._id.toString(),
-        planName: plan.name,
-      },
-    },
-  });
-
-  return {
-    orderId: payment.orderId,
-    amount: payment.amount,
-    amountInPaise: payment.amountInPaise,
-    currency: payment.currency,
-    keyId: isRazorpayConfigured() && process.env.RAZORPAY_KEY_ID ? String(process.env.RAZORPAY_KEY_ID).trim() : '',
+  const formatPlanOrderResponse = (paymentRecord, isIdempotent = false) => ({
+    orderId: paymentRecord.orderId,
+    amount: paymentRecord.amount,
+    amountInPaise: paymentRecord.amountInPaise,
+    currency: paymentRecord.currency,
+    keyId,
+    isIdempotent,
     plan: {
       id: plan._id,
       name: plan.name,
@@ -120,7 +302,138 @@ export const createPaymentOrder = async (userId, planId) => {
       durationDays: plan.durationDays,
       hashRate: plan.hashRate,
     },
-  };
+  });
+
+  // 3b. Idempotent replay lookup when idempotencyKey is supplied
+  if (trimmedIdempotencyKey) {
+    const existingByKey = await Payment.findOne({
+      user: userId,
+      idempotencyKey: trimmedIdempotencyKey,
+    });
+    if (existingByKey) {
+      if (String(existingByKey.plan) !== String(plan._id)) {
+        const err = new Error('Idempotency key cannot be reused for a different plan');
+        err.statusCode = 409;
+        throw err;
+      }
+      return formatPlanOrderResponse(existingByKey, true);
+    }
+  }
+
+  // 4. Convert INR price to paise accurately (1 INR = 100 paise)
+  const amountInPaise = Math.round(plan.price * 100);
+  const receipt = trimmedIdempotencyKey
+    ? `rcpt_p_${crypto
+        .createHash('sha256')
+        .update(`${String(userId)}:${String(plan._id)}:${trimmedIdempotencyKey}`)
+        .digest('hex')
+        .slice(0, 24)}`
+    : `rcpt_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+
+  // 5. Create gateway order via Razorpay API (or recover via deterministic receipt on retry/timeout)
+  let gatewayOrderId = '';
+  if (trimmedIdempotencyKey && typeof razorpay?.orders?.all === 'function') {
+    try {
+      const existingOrders = await runGatewayWithTimeout(
+        razorpay.orders.all({ receipt, count: 10 }),
+        8000,
+        'Razorpay plan receipt pre-check'
+      );
+      const matched = Array.isArray(existingOrders?.items)
+        ? existingOrders.items.find(
+            (o) =>
+              o &&
+              String(o.receipt || '').trim() === receipt &&
+              Number(o.amount) === amountInPaise &&
+              String(o.currency || '').toUpperCase() === 'INR'
+          )
+        : null;
+      if (matched?.id) {
+        gatewayOrderId = matched.id;
+      }
+    } catch (_) {}
+  }
+
+  if (!gatewayOrderId) {
+    try {
+      const rzpOrder = await runGatewayWithTimeout(
+        razorpay.orders.create({
+          amount: amountInPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            userId: userId.toString(),
+            planId: plan._id.toString(),
+            planName: plan.name,
+            environment: appEnv,
+          },
+        }),
+        10000,
+        'Razorpay plan order creation'
+      );
+      gatewayOrderId = rzpOrder.id;
+    } catch (gatewayError) {
+      console.error('[PaymentService] Razorpay order creation failed:', gatewayError.message);
+      const error = new Error(`Payment gateway order creation failed: ${gatewayError.message}`);
+      error.statusCode = gatewayError.isTimeout ? 504 : 502;
+      throw error;
+    }
+  }
+
+  // 6. Persist payment audit record with status 'created'
+  let payment;
+  try {
+    payment = await Payment.create({
+      user: userId,
+      plan: plan._id,
+      gateway: 'razorpay',
+      orderId: gatewayOrderId,
+      amount: plan.price,
+      amountInPaise,
+      currency: 'INR',
+      receipt,
+      ...(trimmedIdempotencyKey ? { idempotencyKey: trimmedIdempotencyKey } : {}),
+      status: 'created',
+      paymentMethod: 'upi',
+      isTest: razorpayKeyMode === 'test',
+      ...(razorpayKeyMode === 'test' || razorpayKeyMode === 'live'
+        ? { gatewayMode: razorpayKeyMode }
+        : {}),
+      environment: appEnv,
+      metadata: {
+        appEnv,
+        ...(razorpayKeyMode === 'test' || razorpayKeyMode === 'live'
+          ? { gatewayMode: razorpayKeyMode }
+          : {}),
+        isRazorpayTestMode: razorpayKeyMode === 'test',
+        notes: {
+          userId: userId.toString(),
+          planId: plan._id.toString(),
+          planName: plan.name,
+          environment: appEnv,
+        },
+      },
+    });
+  } catch (persistErr) {
+    if (
+      trimmedIdempotencyKey &&
+      (persistErr.code === 11000 || String(persistErr?.message || '').includes('E11000'))
+    ) {
+      const concurrent = await Payment.findOne({
+        user: userId,
+        idempotencyKey: trimmedIdempotencyKey,
+      });
+      if (concurrent) {
+        return formatPlanOrderResponse(concurrent, true);
+      }
+    }
+    console.error(
+      `[PaymentService] CRITICAL: Gateway order ${gatewayOrderId} (receipt=${receipt}) created but DB persistence failed: ${persistErr.message}`
+    );
+    throw persistErr;
+  }
+
+  return formatPlanOrderResponse(payment, false);
 };
 
 /**
@@ -134,6 +447,15 @@ export const createPaymentOrder = async (userId, planId) => {
  * @returns {Promise<Object>} Verification outcome and activated UserPlan
  */
 export const verifyPayment = async (userId, { orderId, paymentId, signature }) => {
+  if (!isIntegrityIndexesReady()) {
+    const error = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw error;
+  }
+
   // 1. Validate required payload parameters
   if (!orderId || !paymentId || !signature) {
     const error = new Error('Missing required payment verification parameters: orderId, paymentId, and signature are required');
@@ -156,6 +478,8 @@ export const verifyPayment = async (userId, { orderId, paymentId, signature }) =
     throw error;
   }
 
+  assertPaymentRecordEnvironmentCompatible(payment);
+
   // 4. Idempotency safeguard: if plan is already activated, return immediately without duplicate provisioning
   if (payment.userPlan) {
     const existingUserPlan = await UserPlan.findById(payment.userPlan);
@@ -172,7 +496,7 @@ export const verifyPayment = async (userId, { orderId, paymentId, signature }) =
     };
   }
 
-  // 5. Cryptographically verify payment signature
+  // 5. Cryptographically verify payment signature before collision checks or gateway queries
   const isSignatureValid = verifyPaymentSignature({ orderId, paymentId, signature });
   if (!isSignatureValid) {
     payment.status = 'failed';
@@ -186,6 +510,23 @@ export const verifyPayment = async (userId, { orderId, paymentId, signature }) =
     const error = new Error('Invalid payment signature: verification failed');
     error.statusCode = 400;
     throw error;
+  }
+
+  await assertUniquePaymentIdAcrossEntities(paymentId, payment._id);
+
+  // 5b. Verify payment capture directly with Razorpay API before activating plan
+  const { isProduction } = resolveDeploymentEnv(process.env);
+  if ((!payment.gateway || payment.gateway === 'razorpay') && (isRazorpayConfigured() || isProduction)) {
+    const expectedAmountPaise = payment.amountInPaise ?? Math.round(Number(payment.amount) * 100);
+    await verifyRazorpayCapturedPaymentEvidence({
+      razorpay: getRazorpayInstance(),
+      orderId,
+      paymentId,
+      expectedAmountPaise,
+      expectedCurrency: payment.currency || 'INR',
+      expectedUserId: userId,
+      requireLiveMode: isProduction,
+    });
   }
 
   // 6. Activate the plan atomically
@@ -204,6 +545,8 @@ export const verifyPayment = async (userId, { orderId, paymentId, signature }) =
 export const activatePlanForPayment = async (payment, paymentId, signature = '', options = {}) => {
   const session = options.session || null;
   const sessionOpt = session ? { session } : {};
+
+  assertPaymentRecordEnvironmentCompatible(payment);
 
   // Check if plan has already been activated
   if (payment.userPlan) {
@@ -275,6 +618,8 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
         endDate,
         status: 'active',
         idempotencyKey,
+        ...(isTestPaymentRecord(payment) ? { isTest: true } : {}),
+        ...(payment.environment ? { environment: payment.environment } : {}),
       };
       if (session) {
         const created = await UserPlan.create([planPayload], { session });
@@ -292,8 +637,14 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
     }
   }
 
+  // Check cross-order/cross-deposit paymentId collisions before assigning
+  const nextPaymentId = paymentId ? String(paymentId).trim() : payment.paymentId ? String(payment.paymentId).trim() : '';
+  if (nextPaymentId) {
+    await assertUniquePaymentIdAcrossEntities(nextPaymentId, payment._id);
+  }
+
   // Update payment record with captured status and linked UserPlan
-  payment.paymentId = paymentId || payment.paymentId;
+  payment.paymentId = nextPaymentId || payment.paymentId;
   if (signature) {
     payment.signature = signature;
   }
@@ -301,7 +652,19 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
   payment.userPlan = userPlan._id;
   payment.activatedAt = new Date();
   if (typeof payment.save === 'function') {
-    await payment.save(sessionOpt);
+    try {
+      await payment.save(sessionOpt);
+    } catch (saveErr) {
+      if (saveErr.code === 11000 || String(saveErr?.message || '').includes('E11000')) {
+        const dupErr = new Error(
+          `Duplicate payment ID ${nextPaymentId}: already linked to another payment order`
+        );
+        dupErr.statusCode = 409;
+        dupErr.code = 'ERR_DUPLICATE_PAYMENT_ID';
+        throw dupErr;
+      }
+      throw saveErr;
+    }
   }
 
   // 7. Process referral reward for referrer if this is referred user's first eligible plan purchase
@@ -615,6 +978,62 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
     }
 
     if (kind === 'payment') {
+      const {
+        nodeEnv: whNodeEnv,
+        isProduction: whIsProd,
+        isStaging: whIsStaging,
+        razorpayTestModeAllowed: whTestAllowed,
+      } = resolveDeploymentEnv(process.env);
+      const paymentProvenance = classifyFinancialRecordProvenance(record, { kind: 'payment' });
+      if (
+        whNodeEnv === 'production' &&
+        (paymentProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+          paymentProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS)
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory:
+            paymentProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+              ? 'PROVENANCE_CONTRADICTORY'
+              : 'PROVENANCE_AMBIGUOUS',
+          reason: 'Payment record lacks verified environment provenance for webhook processing',
+          markFailed: false,
+        });
+      }
+      if (
+        whIsStaging &&
+        (paymentProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+          record.gatewayMode === 'live' ||
+          record.environment === 'production')
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'STAGING_LIVE_RECORD_BLOCKED',
+          reason: 'Live payment records cannot be processed by staging webhooks',
+          markFailed: false,
+        });
+      }
+      if (isTestPaymentRecord(record)) {
+        const isDevSimBlocked =
+          (record.gateway === 'dev_simulation' ||
+            record.metadata?.isDevSimulation === true ||
+            paymentProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          whNodeEnv === 'production';
+        const isStagingRazorpayValid =
+          whIsStaging &&
+          whTestAllowed &&
+          isRazorpayTestMode(process.env) &&
+          record.gateway === 'razorpay' &&
+          !isDevSimBlocked;
+        if (whIsProd || isDevSimBlocked || (whIsStaging && !isStagingRazorpayValid)) {
+          return rejectWebhookRecord({
+            record,
+            errorCategory: 'PRODUCTION_TEST_BLOCKED',
+            reason: 'Test or simulated payments cannot be activated in this environment',
+            markFailed: false,
+          });
+        }
+      }
       if (record.gateway && String(record.gateway).toLowerCase() !== String(provider).toLowerCase()) {
         return rejectWebhookRecord({
           record,
@@ -623,6 +1042,28 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
         });
       }
     } else if (kind === 'deposit') {
+      const {
+        nodeEnv: whNodeEnv,
+        isProduction: whIsProd,
+        isStaging: whIsStaging,
+        razorpayTestModeAllowed: whTestAllowed,
+      } = resolveDeploymentEnv(process.env);
+      const depositProvenance = classifyFinancialRecordProvenance(record, { kind: 'deposit' });
+      if (
+        whNodeEnv === 'production' &&
+        (depositProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+          depositProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS)
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory:
+            depositProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+              ? 'PROVENANCE_CONTRADICTORY'
+              : 'PROVENANCE_AMBIGUOUS',
+          reason: 'Deposit record lacks verified environment provenance for webhook processing',
+          markFailed: false,
+        });
+      }
       if (
         record.provider === 'bank_transfer' ||
         ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(record.status)
@@ -634,13 +1075,37 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
           markFailed: false,
         });
       }
-      if ((record.isTest === true || record.provider === 'mock') && process.env.NODE_ENV === 'production') {
+      if (
+        whIsStaging &&
+        (depositProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+          record.gatewayMode === 'live' ||
+          record.environment === 'production')
+      ) {
         return rejectWebhookRecord({
           record,
-          errorCategory: 'PRODUCTION_TEST_BLOCKED',
-          reason: 'Test or mock deposits cannot be credited in production',
+          errorCategory: 'STAGING_LIVE_RECORD_BLOCKED',
+          reason: 'Live deposit records cannot be processed by staging webhooks',
           markFailed: false,
         });
+      }
+      if (isTestDepositRecord(record)) {
+        const isMockInProdOrStaging =
+          (record.provider === 'mock' || depositProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          whNodeEnv === 'production';
+        const isStagingRazorpayValid =
+          whIsStaging &&
+          whTestAllowed &&
+          isRazorpayTestMode(process.env) &&
+          record.provider === 'razorpay' &&
+          !isMockInProdOrStaging;
+        if (whIsProd || isMockInProdOrStaging || (whIsStaging && !isStagingRazorpayValid)) {
+          return rejectWebhookRecord({
+            record,
+            errorCategory: 'PRODUCTION_TEST_BLOCKED',
+            reason: 'Test or mock deposits cannot be credited in production',
+            markFailed: false,
+          });
+        }
       }
       if (
         record.provider &&
@@ -700,6 +1165,209 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
     return null;
   };
 
+  const resolveAndVerifyWebhookCaptureEvidence = async ({ record, kind, candidatePaymentId }) => {
+    const { isProduction: whProd } = resolveDeploymentEnv(process.env);
+    const expectedAmountPaise = record.amountInPaise ?? Math.round(Number(record.amount) * 100);
+    const expectedCurrency = String(record.currency || 'INR').toUpperCase();
+    const recordProvider = String(record.provider || record.gateway || '').toLowerCase();
+
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      (recordProvider === 'mock' || recordProvider === 'dev_simulation')
+    ) {
+      return {
+        ok: true,
+        paymentId: candidatePaymentId || '',
+        evidence: {
+          verified: true,
+          paymentId: candidatePaymentId || '',
+          orderId,
+          amount: expectedAmountPaise,
+          currency: expectedCurrency,
+          status: 'captured',
+        },
+      };
+    }
+
+    const markRetryableGatewayError = async (category, message) => {
+      if (eventId) {
+        await WebhookEvent.updateOne(
+          { provider, eventId },
+          {
+            $set: {
+              status: 'failed',
+              failedAt: new Date(),
+              lastErrorCategory: category,
+              lastErrorMessage: message,
+            },
+          }
+        );
+      }
+      return {
+        ok: false,
+        response: {
+          status: 'gateway_pending',
+          eventId,
+          orderId,
+          eventType,
+          retryable: true,
+          reason: message,
+        },
+      };
+    };
+
+    const quarantineWebhookAnomaly = async (category, message) => {
+      if (eventId) {
+        await WebhookEvent.updateOne(
+          { provider, eventId },
+          {
+            $set: {
+              status: 'quarantined',
+              orderId: orderId || '',
+              paymentId: candidatePaymentId || '',
+              lastErrorCategory: category,
+              lastErrorMessage: message,
+              'metadata.requiresManualReview': true,
+              'metadata.quarantinedAt': new Date(),
+            },
+          }
+        );
+      }
+      if (kind === 'deposit' && record?._id) {
+        await safeUpdateDepositMetadata(record._id, record, {
+          'metadata.reconciliationRequiresManualReview': true,
+          'metadata.quarantineReason': category,
+          'metadata.quarantinedAt': new Date(),
+        });
+      }
+      try {
+        await dispatchQuarantineAlert({
+          withdrawal: {
+            _id: record?._id || eventId,
+            withdrawalReference: record?.depositReference || record?.orderId || `WEBHOOK-${eventId}`,
+            amount: record?.amount || 0,
+            currency: expectedCurrency,
+            status: record?.status || 'quarantined',
+            user: record?.user,
+            metadata: record?.metadata || {},
+          },
+          reason: message,
+        });
+      } catch (_) {}
+
+      return {
+        ok: false,
+        response: {
+          status: 'quarantined',
+          eventId,
+          orderId,
+          eventType,
+          reason: message,
+        },
+      };
+    };
+
+    if (!candidatePaymentId) {
+      if (eventType !== 'order.paid') {
+        return {
+          ok: false,
+          response: await rejectWebhookRecord({
+            record,
+            errorCategory: 'PAYMENT_ID_MISSING',
+            reason: 'Payment ID is missing in captured webhook event',
+          }),
+        };
+      }
+
+      if (!isRazorpayConfigured() && process.env.NODE_ENV !== 'production') {
+        return quarantineWebhookAnomaly(
+          'ORDER_PAID_MISSING_PAYMENT_ID',
+          `order.paid webhook for order ${orderId} lacked paymentId and gateway client is unconfigured; quarantined`
+        );
+      }
+
+      const resolved = await resolveCapturedPaymentForRazorpayOrder({
+        razorpay: getRazorpayInstance(),
+        orderId,
+        expectedAmountPaise,
+        expectedCurrency,
+        expectedUserId: record.user,
+        requireLiveMode: whProd,
+      });
+
+      if (resolved.status === 'gateway_timeout' || resolved.status === 'gateway_error') {
+        return markRetryableGatewayError('GATEWAY_LOOKUP_FAILED', resolved.reason);
+      }
+      if (resolved.status !== 'captured' || !resolved.payment?.id) {
+        return quarantineWebhookAnomaly(
+          `ORDER_PAID_${String(resolved.status || 'UNVERIFIED').toUpperCase()}`,
+          resolved.reason || `order.paid could not verify a single captured payment for order ${orderId}`
+        );
+      }
+
+      const verifiedPid = String(resolved.payment.id).trim();
+      return {
+        ok: true,
+        paymentId: verifiedPid,
+        evidence: {
+          verified: true,
+          paymentId: verifiedPid,
+          orderId,
+          amount: Number(resolved.payment.amount),
+          currency: String(resolved.payment.currency || expectedCurrency).toUpperCase(),
+          status: 'captured',
+          raw: resolved.payment,
+        },
+      };
+    }
+
+    if (isRazorpayConfigured() || whProd) {
+      try {
+        const evidence = await verifyRazorpayCapturedPaymentEvidence({
+          razorpay: getRazorpayInstance(),
+          orderId,
+          paymentId: candidatePaymentId,
+          expectedAmountPaise,
+          expectedCurrency,
+          expectedUserId: record.user,
+          requireLiveMode: whProd,
+        });
+        return {
+          ok: true,
+          paymentId: evidence.paymentId,
+          evidence,
+        };
+      } catch (err) {
+        if (err.isGatewayError || err.isTimeout) {
+          return markRetryableGatewayError(err.code || 'GATEWAY_VERIFICATION_FAILED', err.message);
+        }
+        return quarantineWebhookAnomaly(err.code || 'GATEWAY_CAPTURE_REJECTED', err.message);
+      }
+    }
+
+    // Offline unit-test mode without Razorpay API credentials: require cryptographic signature + captured fields
+    const payloadStatus = String(paymentEntity?.status || '').trim().toLowerCase();
+    if (eventType === 'order.paid' && payloadStatus && payloadStatus !== 'captured') {
+      return quarantineWebhookAnomaly(
+        'UNCAPTURED_ORDER_PAID_WEBHOOK',
+        `order.paid webhook payment status is "${paymentEntity.status}", not captured`
+      );
+    }
+
+    return {
+      ok: true,
+      paymentId: String(candidatePaymentId).trim(),
+      evidence: {
+        verified: true,
+        paymentId: String(candidatePaymentId).trim(),
+        orderId,
+        amount: expectedAmountPaise,
+        currency: expectedCurrency,
+        status: 'captured',
+      },
+    };
+  };
+
   try {
     let result = null;
 
@@ -710,14 +1378,16 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
             { provider, eventId },
             {
               $set: {
-                status: 'processed',
-                processedAt: new Date(),
+                status: 'quarantined',
                 lastErrorCategory: 'ORDER_ID_ABSENT',
+                lastErrorMessage: 'Captured/paid webhook arrived without orderId; quarantined for review',
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
               },
             }
           );
         }
-        return { status: 'ignored', reason: 'Order ID absent in webhook event' };
+        return { status: 'quarantined', reason: 'Order ID absent in webhook event' };
       }
 
       // A. Check for Plan Purchase record (Payment model)
@@ -739,7 +1409,16 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
             return validationRejection;
           }
 
-          await activatePlanForPayment(payment, paymentId, '');
+          const gwCheck = await resolveAndVerifyWebhookCaptureEvidence({
+            record: payment,
+            kind: 'payment',
+            candidatePaymentId: paymentId,
+          });
+          if (!gwCheck.ok) {
+            return gwCheck.response;
+          }
+
+          await activatePlanForPayment(payment, gwCheck.paymentId, '');
           result = { status: 'processed', orderId, eventType, type: 'plan_purchase' };
         }
 
@@ -753,7 +1432,7 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
                 resourceType: 'plan_purchase',
                 resourceReference: payment.orderId,
                 orderId: payment.orderId,
-                paymentId: paymentId || '',
+                paymentId: payment.paymentId || paymentId || '',
               },
             }
           );
@@ -769,7 +1448,8 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
         // Idempotency: if already completed, check if transaction ledger entry exists
         if (deposit.status === 'completed') {
           const existingTx = await Transaction.findOne({ reference: deposit.depositReference });
-          if (existingTx) {
+          const missingPid = deposit.provider === 'razorpay' && !String(deposit.paymentId || '').trim();
+          if (existingTx && !missingPid) {
             result = {
               status: 'already_processed',
               orderId,
@@ -778,14 +1458,42 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
               depositReference: deposit.depositReference,
             };
           } else {
-            // Forward-recover missing ledger entry or credit uncredited wallet after previous failure
-            let isNewlyCredited = false;
-            try {
-              const reconcileRes = await reconcileDepositRecord(deposit.depositReference);
-              isNewlyCredited =
-                reconcileRes?.status === 'recovered' &&
-                String(reconcileRes?.message || '').includes('successfully completed');
-            } catch (_) {}
+            // Missing ledger OR completed Razorpay deposit missing paymentId -> delegate to hardened reconcileDepositRecord.
+            // Never swallow reconciliation errors as already_processed: propagate transient DB/gateway failures so event retries safely.
+            const reconcileRes = await reconcileDepositRecord(deposit.depositReference);
+
+            if (reconcileRes?.quarantined || reconcileRes?.status === 'uncertain') {
+              if (eventId) {
+                await WebhookEvent.updateOne(
+                  { provider, eventId },
+                  {
+                    $set: {
+                      status: 'quarantined',
+                      resourceType: 'wallet_deposit',
+                      resourceReference: deposit.depositReference,
+                      orderId,
+                      paymentId: paymentId || '',
+                      lastErrorCategory: 'DEPOSIT_ANOMALY_QUARANTINED',
+                      lastErrorMessage: reconcileRes.message || 'Deposit inconsistency quarantined',
+                      'metadata.requiresManualReview': true,
+                      'metadata.quarantinedAt': new Date(),
+                    },
+                  }
+                );
+              }
+              return {
+                status: 'quarantined',
+                orderId,
+                eventType,
+                type: 'wallet_deposit',
+                depositReference: deposit.depositReference,
+                reason: reconcileRes.message,
+              };
+            }
+
+            const isNewlyCredited =
+              reconcileRes?.status === 'recovered' &&
+              String(reconcileRes?.message || '').includes('successfully completed');
 
             result = {
               status: isNewlyCredited ? 'processed' : 'already_processed',
@@ -806,7 +1514,7 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
                   resourceType: 'wallet_deposit',
                   resourceReference: deposit.depositReference,
                   orderId,
-                  paymentId: paymentId || '',
+                  paymentId: deposit.paymentId || paymentId || '',
                 },
               }
             );
@@ -822,12 +1530,150 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
           return validationRejection;
         }
 
-        // Execute atomic single-winner deposit credit
-        const creditResult = await processDepositCredit({
-          deposit,
-          paymentId: paymentId || deposit.paymentId,
-          effectiveOrderId: orderId,
+        // Handle late capture webhook for cancelled or failed deposit safely without auto-credit
+        if (deposit.status === 'cancelled' || deposit.status === 'failed') {
+          deposit.metadata = {
+            ...deposit.metadata,
+            reconciliationRequiresManualReview: true,
+            lateWebhookCapturedAfterTermination: true,
+            lateWebhookEventId: eventId || undefined,
+            lateWebhookPaymentId: paymentId || undefined,
+            lateWebhookReceivedAt: new Date(),
+          };
+          if (typeof deposit.save === 'function') {
+            await deposit.save();
+          }
+          if (typeof Deposit.updateOne === 'function') {
+            try {
+              await Deposit.updateOne(
+                { _id: deposit._id },
+                {
+                  $set: {
+                    'metadata.reconciliationRequiresManualReview': true,
+                    'metadata.lateWebhookCapturedAfterTermination': true,
+                    'metadata.lateWebhookEventId': eventId || undefined,
+                    'metadata.lateWebhookPaymentId': paymentId || undefined,
+                    'metadata.lateWebhookReceivedAt': new Date(),
+                  },
+                }
+              );
+            } catch (_) {}
+          }
+
+          if (eventId) {
+            await WebhookEvent.updateOne(
+              { provider, eventId },
+              {
+                $set: {
+                  status: 'quarantined',
+                  resourceType: 'wallet_deposit',
+                  resourceReference: deposit.depositReference,
+                  orderId,
+                  paymentId: paymentId || '',
+                  lastErrorCategory: 'LATE_CAPTURE_ON_TERMINATED_DEPOSIT',
+                  lastErrorMessage: `Received ${eventType} webhook for ${deposit.status} deposit ${deposit.depositReference}; quarantined without automatic wallet credit.`,
+                  'metadata.requiresManualReview': true,
+                  'metadata.quarantinedAt': new Date(),
+                },
+              }
+            );
+          }
+
+          try {
+            await dispatchQuarantineAlert({
+              withdrawal: {
+                _id: deposit._id,
+                withdrawalReference: deposit.depositReference,
+                amount: deposit.amount,
+                currency: deposit.currency || 'INR',
+                status: deposit.status,
+                user: deposit.user,
+                metadata: deposit.metadata,
+              },
+              reason: `Late ${eventType} webhook received for ${deposit.status} deposit ${deposit.depositReference} (paymentId=${paymentId || 'N/A'}). Wallet was NOT credited.`,
+            });
+          } catch (_) {}
+
+          return {
+            status: 'quarantined',
+            orderId,
+            eventType,
+            type: 'wallet_deposit',
+            depositReference: deposit.depositReference,
+            reason: `Deposit is ${deposit.status}; late captured payment quarantined without crediting wallet`,
+          };
+        }
+
+        const gwCheck = await resolveAndVerifyWebhookCaptureEvidence({
+          record: deposit,
+          kind: 'deposit',
+          candidatePaymentId: paymentId || deposit.paymentId,
         });
+        if (!gwCheck.ok) {
+          return gwCheck.response;
+        }
+
+        const effectivePid = gwCheck.paymentId || paymentId || deposit.paymentId;
+
+        // Reject duplicate paymentId if already linked to another deposit or payment
+        if (effectivePid) {
+          const dupPaymentDeposit = await Deposit.findOne({
+            paymentId: String(effectivePid).trim(),
+            _id: { $ne: deposit._id },
+          });
+          if (dupPaymentDeposit && String(dupPaymentDeposit._id) !== String(deposit._id)) {
+            return rejectWebhookRecord({
+              record: deposit,
+              errorCategory: 'DUPLICATE_PAYMENT_ID',
+              reason: `Duplicate payment ID ${effectivePid}: already linked to deposit ${dupPaymentDeposit.depositReference}`,
+              markFailed: false,
+            });
+          }
+        }
+
+        // Execute atomic single-winner deposit credit with verified gateway evidence
+        let creditResult;
+        try {
+          creditResult = await processDepositCredit({
+            deposit,
+            paymentId: effectivePid,
+            effectiveOrderId: orderId,
+            gatewayPaymentEvidence: gwCheck.evidence,
+          });
+        } catch (creditErr) {
+          if (creditErr?.statusCode === 409) {
+            return rejectWebhookRecord({
+              record: deposit,
+              errorCategory: 'DUPLICATE_PAYMENT_ID',
+              reason: creditErr.message,
+              markFailed: false,
+            });
+          }
+          if (creditErr?.isGatewayError || creditErr?.isTimeout) {
+            if (eventId) {
+              await WebhookEvent.updateOne(
+                { provider, eventId },
+                {
+                  $set: {
+                    status: 'failed',
+                    failedAt: new Date(),
+                    lastErrorCategory: creditErr.code || 'GATEWAY_VERIFICATION_FAILED',
+                    lastErrorMessage: creditErr.message,
+                  },
+                }
+              );
+            }
+            return {
+              status: 'gateway_pending',
+              eventId,
+              orderId,
+              eventType,
+              retryable: true,
+              reason: creditErr.message,
+            };
+          }
+          throw creditErr;
+        }
 
         if (eventId) {
           await WebhookEvent.updateOne(
@@ -839,7 +1685,7 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
                 resourceType: 'wallet_deposit',
                 resourceReference: deposit.depositReference,
                 orderId,
-                paymentId: paymentId || '',
+                paymentId: effectivePid || '',
               },
             }
           );
@@ -912,16 +1758,18 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
 
         // Check Wallet Deposit
         const deposit = await Deposit.findOne({ orderId });
-        if (deposit && deposit.status !== 'completed') {
-          deposit.status = 'failed';
-          deposit.failureReason = paymentEntity?.error_description || 'Payment failed at gateway';
-          deposit.metadata = {
-            ...deposit.metadata,
-            errorCode: paymentEntity?.error_code,
-            errorDescription: paymentEntity?.error_description,
-            failedAt: new Date(),
-          };
-          await deposit.save();
+        if (deposit) {
+          if (['created', 'pending'].includes(deposit.status)) {
+            deposit.status = 'failed';
+            deposit.failureReason = paymentEntity?.error_description || 'Payment failed at gateway';
+            deposit.metadata = {
+              ...deposit.metadata,
+              errorCode: paymentEntity?.error_code,
+              errorDescription: paymentEntity?.error_description,
+              failedAt: new Date(),
+            };
+            await deposit.save();
+          }
 
           if (eventId) {
             await WebhookEvent.updateOne(
@@ -954,18 +1802,429 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
       return { status: 'processed', eventType };
     }
 
+    // 5. Handle Razorpay refund webhooks (payment.refunded, refund.created, refund.processed, refund.failed)
+    // Safe quarantine + impact detection + alert without automatic negative wallet balances,
+    // balance clawbacks, or cancelling existing obligations without reviewed accounting policy.
+    if (['payment.refunded', 'refund.created', 'refund.processed', 'refund.failed'].includes(eventType)) {
+      const refundEntity = event?.payload?.refund?.entity;
+      const refundId = refundEntity?.id ? String(refundEntity.id).trim() : '';
+      const refundPaymentId = String(refundEntity?.payment_id || paymentEntity?.id || '').trim();
+      const refundOrderId = String(paymentEntity?.order_id || refundEntity?.notes?.order_id || '').trim();
+      const refundStatusRaw = String(
+        refundEntity?.status || (eventType === 'payment.refunded' ? 'processed' : '')
+      )
+        .trim()
+        .toLowerCase();
+      const refundAmountPaise =
+        refundEntity?.amount !== undefined && refundEntity?.amount !== null
+          ? Number(refundEntity.amount)
+          : Number(paymentEntity?.amount_refunded ?? 0);
+      const totalRefundedPaise = Number(paymentEntity?.amount_refunded ?? refundAmountPaise ?? 0);
+
+      if (!refundPaymentId && !refundOrderId) {
+        if (eventId) {
+          await WebhookEvent.updateOne(
+            { provider, eventId },
+            {
+              $set: {
+                status: 'quarantined',
+                lastErrorCategory: 'REFUND_IDENTIFIERS_MISSING',
+                lastErrorMessage: `Refund webhook ${eventType} missing both paymentId and orderId`,
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
+              },
+            }
+          );
+        }
+        return { status: 'quarantined', eventId, eventType, reason: 'Missing paymentId and orderId on refund event' };
+      }
+
+      if (eventType.startsWith('refund.') && !refundId) {
+        if (eventId) {
+          await WebhookEvent.updateOne(
+            { provider, eventId },
+            {
+              $set: {
+                status: 'quarantined',
+                orderId: refundOrderId,
+                paymentId: refundPaymentId,
+                lastErrorCategory: 'REFUND_ID_MISSING',
+                lastErrorMessage: `Refund webhook ${eventType} missing refund.entity.id`,
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
+              },
+            }
+          );
+        }
+        return { status: 'quarantined', eventId, eventType, reason: 'Missing refund ID on refund event' };
+      }
+
+      // Optional gateway verification when Razorpay credentials are active
+      if ((isRazorpayConfigured() || resolveDeploymentEnv(process.env).isProduction) && refundPaymentId) {
+        const razorpay = getRazorpayInstance();
+        if (razorpay?.payments?.fetch) {
+          try {
+            const livePayment = await runGatewayWithTimeout(
+              razorpay.payments.fetch(refundPaymentId),
+              8000,
+              'Razorpay refund payment lookup'
+            );
+            if (livePayment && Number(livePayment.amount_refunded || 0) === 0 && eventType !== 'refund.failed') {
+              if (eventId) {
+                await WebhookEvent.updateOne(
+                  { provider, eventId },
+                  {
+                    $set: {
+                      status: 'quarantined',
+                      orderId: refundOrderId,
+                      paymentId: refundPaymentId,
+                      lastErrorCategory: 'REFUND_GATEWAY_STATE_MISMATCH',
+                      lastErrorMessage: `Gateway reports amount_refunded=0 for ${eventType} on ${refundPaymentId}`,
+                      'metadata.requiresManualReview': true,
+                      'metadata.quarantinedAt': new Date(),
+                    },
+                  }
+                );
+              }
+              return {
+                status: 'quarantined',
+                eventId,
+                eventType,
+                reason: 'Gateway payment does not reflect refunded amount',
+              };
+            }
+          } catch (err) {
+            if (eventId) {
+              await WebhookEvent.updateOne(
+                { provider, eventId },
+                {
+                  $set: {
+                    status: 'failed',
+                    failedAt: new Date(),
+                    lastErrorCategory: 'GATEWAY_REFUND_VERIFY_ERROR',
+                    lastErrorMessage: err.message,
+                  },
+                }
+              );
+            }
+            return {
+              status: 'gateway_pending',
+              eventId,
+              eventType,
+              retryable: true,
+              reason: err.message,
+            };
+          }
+        }
+      }
+
+      // Locate affected Deposit or Payment
+      const deposit =
+        (refundPaymentId && (await Deposit.findOne({ paymentId: refundPaymentId }))) ||
+        (refundOrderId && (await Deposit.findOne({ orderId: refundOrderId }))) ||
+        null;
+
+      const paymentQuery =
+        !deposit &&
+        ((refundPaymentId && Payment.findOne({ paymentId: refundPaymentId })) ||
+          (refundOrderId && Payment.findOne({ orderId: refundOrderId })));
+      const payment = paymentQuery
+        ? typeof paymentQuery?.populate === 'function'
+          ? await paymentQuery.populate('plan')
+          : await paymentQuery
+        : null;
+
+      const targetRecord = deposit || payment;
+      if (!targetRecord) {
+        if (eventId) {
+          await WebhookEvent.updateOne(
+            { provider, eventId },
+            {
+              $set: {
+                status: 'quarantined',
+                orderId: refundOrderId,
+                paymentId: refundPaymentId,
+                lastErrorCategory: 'REFUND_TARGET_NOT_FOUND',
+                lastErrorMessage: `Refund webhook ${eventType} could not be matched to any deposit or payment`,
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
+              },
+            }
+          );
+        }
+        return {
+          status: 'quarantined',
+          eventId,
+          eventType,
+          reason: 'Refund target deposit or payment not found',
+        };
+      }
+
+      const dedupKey = refundId || `${eventType}:${refundPaymentId}:${totalRefundedPaise}`;
+      const existingRefundIds = Array.isArray(targetRecord.metadata?.refundIds)
+        ? targetRecord.metadata.refundIds
+        : [];
+      if (eventType !== 'refund.failed' && existingRefundIds.includes(dedupKey)) {
+        if (eventId) {
+          await WebhookEvent.updateOne(
+            { provider, eventId },
+            {
+              $set: {
+                status: 'processed',
+                processedAt: new Date(),
+                resourceType: deposit ? 'wallet_deposit' : 'plan_purchase',
+                resourceReference: deposit ? deposit.depositReference : payment.orderId,
+                orderId: refundOrderId || targetRecord.orderId || '',
+                paymentId: refundPaymentId,
+              },
+            }
+          );
+        }
+        return {
+          status: 'already_processed',
+          eventId,
+          eventType,
+          refundId: dedupKey,
+          type: deposit ? 'wallet_deposit' : 'plan_purchase',
+        };
+      }
+
+      const expectedTotalPaise =
+        targetRecord.amountInPaise ?? Math.round(Number(targetRecord.amount || 0) * 100);
+      const effectiveRefundPaise = totalRefundedPaise || refundAmountPaise || 0;
+      const refundType =
+        eventType === 'refund.failed'
+          ? 'failed'
+          : effectiveRefundPaise > 0 && effectiveRefundPaise < expectedTotalPaise
+            ? 'partial'
+            : 'full';
+
+      if (eventType === 'refund.failed') {
+        const failedMeta = {
+          ...(targetRecord.metadata || {}),
+          lastRefundFailure: {
+            refundId: refundId || null,
+            eventId,
+            amountPaise: refundAmountPaise,
+            reason: refundEntity?.error_reason || refundStatusRaw || 'refund_failed',
+            recordedAt: new Date(),
+          },
+        };
+        if (deposit) {
+          await safeUpdateDepositMetadata(deposit._id, deposit, {
+            'metadata.lastRefundFailure': failedMeta.lastRefundFailure,
+          });
+        } else if (payment) {
+          payment.metadata = failedMeta;
+          if (typeof payment.save === 'function') await payment.save();
+        }
+        if (eventId) {
+          await WebhookEvent.updateOne(
+            { provider, eventId },
+            {
+              $set: {
+                status: 'processed',
+                processedAt: new Date(),
+                resourceType: deposit ? 'wallet_deposit' : 'plan_purchase',
+                resourceReference: deposit ? deposit.depositReference : payment.orderId,
+                orderId: refundOrderId || targetRecord.orderId || '',
+                paymentId: refundPaymentId,
+              },
+            }
+          );
+        }
+        return {
+          status: 'processed',
+          eventId,
+          eventType,
+          refundType: 'failed',
+          reason: 'Refund failure recorded without altering ledger',
+        };
+      }
+
+      // Detect impacted downstream entities without mutating customer balances or plans
+      let linkedTransaction = null;
+      let linkedWallet = null;
+      let linkedUserPlan = null;
+      let linkedReferralReward = null;
+
+      if (deposit) {
+        if (typeof Transaction.findOne === 'function') {
+          linkedTransaction = await Transaction.findOne({ reference: deposit.depositReference });
+        }
+        if (typeof Wallet.findOne === 'function') {
+          linkedWallet = await Wallet.findOne({ user: deposit.user });
+        }
+      } else if (payment) {
+        if (payment.userPlan && typeof UserPlan.findById === 'function') {
+          linkedUserPlan = await UserPlan.findById(payment.userPlan);
+        }
+        if (typeof ReferralReward.findOne === 'function') {
+          linkedReferralReward = await ReferralReward.findOne({ qualifyingPayment: payment._id });
+        }
+      }
+
+      const refundAuditEntry = {
+        refundId: dedupKey,
+        eventId,
+        eventType,
+        refundType,
+        refundStatus: refundStatusRaw || 'processed',
+        refundAmountPaise,
+        totalRefundedPaise: effectiveRefundPaise,
+        paymentId: refundPaymentId,
+        recordedAt: new Date(),
+      };
+
+      const impactSummary = {
+        resourceType: deposit ? 'wallet_deposit' : 'plan_purchase',
+        reference: deposit ? deposit.depositReference : payment.orderId,
+        refundType,
+        refundAmountPaise,
+        totalRefundedPaise: effectiveRefundPaise,
+        wasCompletedOrCredited: deposit
+          ? ['completed', 'COMPLETED'].includes(deposit.status) || Boolean(linkedTransaction)
+          : Boolean(payment.userPlan || payment.status === 'captured'),
+        affectedTransactionId: linkedTransaction?._id ? String(linkedTransaction._id) : null,
+        affectedWalletId: linkedWallet?._id ? String(linkedWallet._id) : null,
+        affectedWalletBalanceSnapshot: linkedWallet?.balance ?? null,
+        affectedUserPlanId: linkedUserPlan?._id ? String(linkedUserPlan._id) : payment?.userPlan ? String(payment.userPlan) : null,
+        affectedReferralRewardId: linkedReferralReward?._id ? String(linkedReferralReward._id) : null,
+      };
+
+      const nextRefundIds = [...existingRefundIds, dedupKey];
+      const existingRefundEvents = Array.isArray(targetRecord.metadata?.refundEvents)
+        ? targetRecord.metadata.refundEvents
+        : [];
+      const nextRefundEvents = [...existingRefundEvents, refundAuditEntry];
+
+      if (deposit) {
+        await safeUpdateDepositMetadata(deposit._id, deposit, {
+          'metadata.reconciliationRequiresManualReview': true,
+          'metadata.refundRequiresManualReview': true,
+          'metadata.quarantineReason': `GATEWAY_${refundType.toUpperCase()}_REFUND`,
+          'metadata.refundStatus': refundType,
+          'metadata.refundedAmountPaise': effectiveRefundPaise,
+          'metadata.refundIds': nextRefundIds,
+          'metadata.refundEvents': nextRefundEvents,
+          'metadata.refundImpactSummary': impactSummary,
+          'metadata.quarantinedAt': new Date(),
+        });
+      } else if (payment) {
+        payment.metadata = {
+          ...(payment.metadata || {}),
+          reconciliationRequiresManualReview: true,
+          refundRequiresManualReview: true,
+          quarantineReason: `GATEWAY_${refundType.toUpperCase()}_REFUND`,
+          refundStatus: refundType,
+          refundedAmountPaise: effectiveRefundPaise,
+          refundIds: nextRefundIds,
+          refundEvents: nextRefundEvents,
+          refundImpactSummary: impactSummary,
+          quarantinedAt: new Date(),
+        };
+        if (typeof payment.save === 'function') {
+          await payment.save();
+        }
+      }
+
+      await dispatchQuarantineAlert({
+        withdrawal: {
+          _id: targetRecord._id,
+          withdrawalReference: deposit ? deposit.depositReference : payment.orderId,
+          amount: targetRecord.amount,
+          currency: targetRecord.currency || 'INR',
+          status: targetRecord.status,
+          user: targetRecord.user,
+          metadata: targetRecord.metadata,
+        },
+        reason: `${refundType.toUpperCase()} refund webhook (${eventType}, refundId=${dedupKey}) received. Quarantined for manual accounting reconciliation; wallet/obligations were NOT automatically modified.`,
+      });
+
+      await persistAuditLog({
+        entityType: deposit ? 'Deposit' : 'Payment',
+        entityId: targetRecord._id,
+        operationReference: deposit ? deposit.depositReference : payment.orderId,
+        action: deposit ? 'WEBHOOK_REFUND_QUARANTINE' : 'PAYMENT_REFUND_QUARANTINE',
+        performedBy: targetRecord.user,
+        decision: 'QUARANTINE_REFUND',
+        reason: `Gateway ${refundType} refund ${dedupKey} quarantined via ${eventType} without balance clawback`,
+        stateBefore: { status: targetRecord.status, walletBalance: linkedWallet?.balance ?? null },
+        stateAfter: { status: targetRecord.status, quarantined: true, impactSummary },
+      });
+
+      if (eventId) {
+        await WebhookEvent.updateOne(
+          { provider, eventId },
+          {
+            $set: {
+              status: 'quarantined',
+              resourceType: deposit ? 'wallet_deposit' : 'plan_purchase',
+              resourceReference: deposit ? deposit.depositReference : payment.orderId,
+              orderId: refundOrderId || targetRecord.orderId || '',
+              paymentId: refundPaymentId,
+              lastErrorCategory: `GATEWAY_${refundType.toUpperCase()}_REFUND_QUARANTINED`,
+              lastErrorMessage: `Refund (${refundType}) requires manual accounting review`,
+              'metadata.requiresManualReview': true,
+              'metadata.refundType': refundType,
+              'metadata.refundId': dedupKey,
+              'metadata.impactSummary': impactSummary,
+              'metadata.quarantinedAt': new Date(),
+            },
+          }
+        );
+      }
+
+      return {
+        status: 'quarantined',
+        eventId,
+        eventType,
+        refundId: dedupKey,
+        refundType,
+        type: deposit ? 'wallet_deposit' : 'plan_purchase',
+        impactSummary,
+        reason: 'Refund detected and quarantined for manual accounting review without altering customer balance',
+      };
+    }
+
+    // 6. Unknown / unsupported webhook events must be quarantined for manual review
+    // rather than silently marked resolved.
     if (eventId) {
       await WebhookEvent.updateOne(
         { provider, eventId },
         {
           $set: {
-            status: 'processed',
-            processedAt: new Date(),
+            status: 'quarantined',
+            orderId: orderId || '',
+            paymentId: paymentId || '',
+            lastErrorCategory: 'UNSUPPORTED_WEBHOOK_EVENT_TYPE',
+            lastErrorMessage: `Unsupported webhook event type "${eventType || 'unknown'}" requires reconciliation`,
+            'metadata.requiresManualReview': true,
+            'metadata.quarantinedAt': new Date(),
           },
         }
       );
     }
-    return { status: 'ignored', reason: `Unhandled event type: ${eventType}` };
+    try {
+      await dispatchQuarantineAlert({
+        withdrawal: {
+          _id: eventDoc?._id || eventId,
+          withdrawalReference: `WEBHOOK-${eventId}`,
+          amount: eventDoc?.metadata?.amount || 0,
+          currency: eventDoc?.metadata?.currency || 'INR',
+          status: 'quarantined',
+          metadata: eventDoc?.metadata || {},
+        },
+        reason: `Unsupported webhook event type "${eventType || 'unknown'}" quarantined for manual review`,
+      });
+    } catch (_) {}
+
+    return {
+      status: 'quarantined',
+      eventId,
+      eventType,
+      reason: `Unsupported event type requires reconciliation: ${eventType || 'unknown'}`,
+    };
   } catch (err) {
     if (eventId) {
       try {
@@ -1013,9 +2272,15 @@ export const getPaymentStatus = async (orderId, userId) => {
  * @returns {Object} Public configuration
  */
 export const getPaymentConfig = () => {
-  const isConfigured = isRazorpayConfigured();
+  const financialOperationsEnabled = isFinancialOperationsEnabled();
+  const isConfigured = financialOperationsEnabled && isRazorpayConfigured();
   return {
     isConfigured,
+    financialOperationsEnabled,
+    unavailableReason: financialOperationsEnabled ? null : 'FINANCIAL_OPERATIONS_DISABLED',
+    unavailableMessage: financialOperationsEnabled
+      ? null
+      : 'Financial operations are currently paused pending operational activation.',
     keyId: isConfigured && process.env.RAZORPAY_KEY_ID ? String(process.env.RAZORPAY_KEY_ID).trim() : '',
     currency: 'INR',
     isSandbox: Boolean(
@@ -1190,4 +2455,5 @@ export default {
   getPaymentStatus,
   getPaymentConfig,
   simulatePlanPurchaseDev,
+  isTestPaymentRecord,
 };

@@ -120,6 +120,13 @@ const dailyEarningSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       default: {},
     },
+    isTest: {
+      type: Boolean,
+    },
+    environment: {
+      type: String,
+      trim: true,
+    },
   },
   {
     timestamps: true,

@@ -29,9 +29,6 @@ const paymentSchema = new mongoose.Schema(
     paymentId: {
       type: String,
       trim: true,
-      sparse: true,
-      unique: true,
-      index: true,
     },
     signature: {
       type: String,
@@ -86,6 +83,25 @@ const paymentSchema = new mongoose.Schema(
     activatedAt: {
       type: Date,
     },
+    idempotencyKey: {
+      type: String,
+      trim: true,
+    },
+    isTest: {
+      type: Boolean,
+    },
+    gatewayMode: {
+      type: String,
+      enum: {
+        values: ['live', 'test', 'dev_simulation'],
+        message: 'gatewayMode must be live, test, or dev_simulation',
+      },
+      trim: true,
+    },
+    environment: {
+      type: String,
+      trim: true,
+    },
   },
   {
     timestamps: true,
@@ -94,9 +110,24 @@ const paymentSchema = new mongoose.Schema(
 
 // Compound index for querying user payments ordered by recency
 paymentSchema.index({ user: 1, createdAt: -1 });
-
-// Index for status queries
-paymentSchema.index({ status: 1 });
+// Enforce uniqueness for non-empty gateway payment IDs without colliding on null/empty fields
+paymentSchema.index(
+  { paymentId: 1 },
+  {
+    name: 'unique_payment_paymentId',
+    unique: true,
+    partialFilterExpression: { paymentId: { $gt: '' } },
+  }
+);
+// Enforce per-user idempotency key uniqueness for direct plan purchases
+paymentSchema.index(
+  { user: 1, idempotencyKey: 1 },
+  {
+    name: 'unique_payment_user_idempotencyKey',
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $gt: '' } },
+  }
+);
 
 paymentSchema.set('toJSON', {
   transform: (doc, ret) => {

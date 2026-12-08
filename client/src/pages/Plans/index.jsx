@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { planService } from '../../services';
+import { isRequestCanceled } from '../../services/readRequest';
 import { useAuth } from '../../context';
 import { Container, Button, SectionHeader } from '../../components/common';
 import { ROUTES } from '../../constants';
@@ -38,15 +39,20 @@ export function PlansPage() {
     setPlansLoading(true);
     setPlansError(null);
     planService
-      .getPlans()
+      .getPlans({ forceRefresh: true })
       .then((data) => {
-        setPlans(data.success && Array.isArray(data.plans) ? data.plans : []);
+        if (data?.success && Array.isArray(data.plans)) {
+          setPlans(data.plans);
+        } else {
+          setPlansError('Failed to load mining plans. Please try again later.');
+        }
       })
       .catch((err) => {
+        if (isRequestCanceled(err)) return;
         console.error('[PlansPage] Error fetching plans:', err);
         const message =
           err.response?.data?.message ||
-          (err.request
+          (!err.response
             ? 'Network error: Unable to reach the Minetrades server. Please check your connection and try again.'
             : 'Failed to load mining plans. Please try again later.');
         setPlansError(message);
@@ -76,29 +82,34 @@ export function PlansPage() {
   // Initial catalog load
   useEffect(() => {
     let isMounted = true;
+    const controller = new AbortController();
     planService
-      .getPlans()
+      .getPlans({ signal: controller.signal })
       .then((data) => {
         if (isMounted) {
-          setPlans(data.success && Array.isArray(data.plans) ? data.plans : []);
+          if (data?.success && Array.isArray(data.plans)) {
+            setPlans(data.plans);
+          } else {
+            setPlansError('Failed to load mining plans. Please try again later.');
+          }
           setPlansLoading(false);
         }
       })
       .catch((err) => {
-        if (isMounted) {
-          console.error('[PlansPage] Error fetching plans:', err);
-          const message =
-            err.response?.data?.message ||
-            (err.request
-              ? 'Network error: Unable to reach the Minetrades server. Please check your connection and try again.'
-              : 'Failed to load mining plans. Please try again later.');
-          setPlansError(message);
-          setPlansLoading(false);
-        }
+        if (isRequestCanceled(err) || controller.signal.aborted || !isMounted) return;
+        console.error('[PlansPage] Error fetching plans:', err);
+        const message =
+          err.response?.data?.message ||
+          (!err.response
+            ? 'Network error: Unable to reach the Minetrades server. Please check your connection and try again.'
+            : 'Failed to load mining plans. Please try again later.');
+        setPlansError(message);
+        setPlansLoading(false);
       });
 
     return () => {
       isMounted = false;
+      controller.abort();
     };
   }, []);
 
