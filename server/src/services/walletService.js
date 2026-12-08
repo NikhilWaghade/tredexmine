@@ -13,7 +13,10 @@ import {
   verifyPaymentSignature,
   getRazorpayKeyMode,
   isRazorpayTestMode,
+  verifyRazorpayCapturedPaymentEvidence,
+  resolveCapturedPaymentForRazorpayOrder,
 } from '../config/razorpay.js';
+import { isIntegrityIndexesReady } from '../config/db.js';
 import {
   resolveDeploymentEnv,
   isFinancialOperationsEnabled,
@@ -223,6 +226,14 @@ export const isTestDepositRecord = (deposit) => {
 };
 
 const assertFinancialOperationsEnabled = () => {
+  if (!isIntegrityIndexesReady()) {
+    const error = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw error;
+  }
   if (!isFinancialOperationsEnabled()) {
     const error = new Error(
       'Financial operations are currently paused pending operational activation.'
@@ -680,7 +691,11 @@ const ensureRazorpayOrderTimeouts = (razorpay) => {
       const method = String(config.method || 'get').toLowerCase();
       if (method === 'post' && /\/orders\/?$/.test(config.url) && !config.timeout) {
         config.timeout = GATEWAY_ORDER_TIMEOUT_MS;
-      } else if (method === 'get' && /\/orders(\?|$)/.test(config.url) && !config.timeout) {
+      } else if (
+        method === 'get' &&
+        (/\/orders(\/|\?|$)/.test(config.url) || /\/payments(\/|\?|$)/.test(config.url)) &&
+        !config.timeout
+      ) {
         config.timeout = GATEWAY_LOOKUP_TIMEOUT_MS;
       }
     }
@@ -1694,10 +1709,20 @@ export const createDepositIntent = async (
     throw error;
   }
 
-  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
-  const existingDepositByKey = trimmedKey
-    ? await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey })
-    : null;
+  const trimmedKey =
+    idempotencyKey && typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+  if (!trimmedKey || trimmedKey.length > 255) {
+    const error = new Error(
+      !trimmedKey
+        ? 'Idempotency key is required for deposit intent'
+        : 'Idempotency key cannot exceed 255 characters'
+    );
+    error.statusCode = 400;
+    error.code = 'ERR_IDEMPOTENCY_KEY_REQUIRED';
+    throw error;
+  }
+
+  const existingDepositByKey = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
 
   // Fail-closed gate on NEW deposit creation while allowing safe replay of existing keys
   if (!existingDepositByKey) {
@@ -1752,80 +1777,84 @@ export const createDepositIntent = async (
           ? 'live'
           : undefined;
 
-  // 4. Database-backed fenced idempotency reservation / replay / reclaim
+  // 4. Database-backed fenced idempotency reservation / replay / reclaim (mandatory; no unfenced bypass)
   const reservationToken = crypto.randomBytes(12).toString('hex');
   let claimedReservation = null;
   let requiresReceiptRecoveryOnly = false;
 
-  if (trimmedKey) {
-    const existingDeposit = existingDepositByKey;
-    if (existingDeposit) {
-      const resolved = await resolveExistingOrReclaimReservation(existingDeposit, {
-        userId,
-        numAmount,
-        selectedProvider,
-        newReservationToken: reservationToken,
-      });
-      if (resolved.replayResponse) {
-        return resolved.replayResponse;
-      }
-      claimedReservation = resolved.claimedReservation;
-      requiresReceiptRecoveryOnly = Boolean(resolved.requiresReceiptRecoveryOnly);
-    } else {
-      const depositReference = `DEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      const initialExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
-      try {
-        claimedReservation = await Deposit.create({
-          user: userId,
-          wallet: wallet._id,
-          amount: numAmount,
-          currency: 'INR',
-          depositReference,
-          provider: selectedProvider,
-          status: 'pending',
-          idempotencyKey: trimmedKey,
+  const existingDeposit = existingDepositByKey;
+  if (existingDeposit) {
+    const resolved = await resolveExistingOrReclaimReservation(existingDeposit, {
+      userId,
+      numAmount,
+      selectedProvider,
+      newReservationToken: reservationToken,
+    });
+    if (resolved.replayResponse) {
+      return resolved.replayResponse;
+    }
+    claimedReservation = resolved.claimedReservation;
+    requiresReceiptRecoveryOnly = Boolean(resolved.requiresReceiptRecoveryOnly);
+  } else {
+    const depositReference = `DEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const initialExpiry = new Date(Date.now() + RESERVATION_LEASE_MS);
+    try {
+      claimedReservation = await Deposit.create({
+        user: userId,
+        wallet: wallet._id,
+        amount: numAmount,
+        currency: 'INR',
+        depositReference,
+        provider: selectedProvider,
+        status: 'pending',
+        idempotencyKey: trimmedKey,
+        reservationToken,
+        leaseExpiresAt: initialExpiry,
+        metadata: {
+          notes: {
+            type: 'wallet_deposit',
+            environment: appEnv,
+          },
+          appEnv,
+          ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
+          ...(razorpayKeyMode === 'test' ? { isRazorpayTestMode: true } : {}),
+          intentReservationState: 'reserving',
           reservationToken,
           leaseExpiresAt: initialExpiry,
-          metadata: {
-            notes: {
-              type: 'wallet_deposit',
-              environment: appEnv,
-            },
-            appEnv,
-            ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
-            ...(razorpayKeyMode === 'test' ? { isRazorpayTestMode: true } : {}),
-            intentReservationState: 'reserving',
-            reservationToken,
-            leaseExpiresAt: initialExpiry,
-            reservationStartedAt: new Date(),
-          },
-          isTest: resolvedIsTest,
-          ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
-          environment: appEnv,
-        });
-      } catch (createErr) {
-        if (createErr.code === 11000 || String(createErr?.message || '').includes('E11000')) {
-          const racedDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
-          if (racedDeposit) {
-            const resolved = await resolveExistingOrReclaimReservation(racedDeposit, {
-              userId,
-              numAmount,
-              selectedProvider,
-              newReservationToken: reservationToken,
-            });
-            if (resolved.replayResponse) {
-              return resolved.replayResponse;
-            }
-            claimedReservation = resolved.claimedReservation;
-            requiresReceiptRecoveryOnly = Boolean(resolved.requiresReceiptRecoveryOnly);
-          } else {
-            throw createErr;
+          reservationStartedAt: new Date(),
+        },
+        isTest: resolvedIsTest,
+        ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
+        environment: appEnv,
+      });
+    } catch (createErr) {
+      if (createErr.code === 11000 || String(createErr?.message || '').includes('E11000')) {
+        const racedDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
+        if (racedDeposit) {
+          const resolved = await resolveExistingOrReclaimReservation(racedDeposit, {
+            userId,
+            numAmount,
+            selectedProvider,
+            newReservationToken: reservationToken,
+          });
+          if (resolved.replayResponse) {
+            return resolved.replayResponse;
           }
+          claimedReservation = resolved.claimedReservation;
+          requiresReceiptRecoveryOnly = Boolean(resolved.requiresReceiptRecoveryOnly);
         } else {
           throw createErr;
         }
+      } else {
+        throw createErr;
       }
     }
+  }
+
+  if (!claimedReservation) {
+    const err = new Error('Deposit reservation could not be initialized');
+    err.statusCode = 500;
+    throw err;
   }
 
   // 5. Heartbeat renewal while holding an active DB lease
@@ -1977,43 +2006,15 @@ export const createDepositIntent = async (
       });
     }
 
-    if (claimedReservation) {
-      return await finalizeDepositReservationFenced(
-        claimedReservation,
-        userId,
-        reservationToken,
-        {
-          orderId,
-          mockSignature,
-        }
-      );
-    }
-
-    const deposit = await Deposit.create({
-      user: userId,
-      wallet: wallet._id,
-      amount: numAmount,
-      currency: 'INR',
-      depositReference,
-      provider: selectedProvider,
-      orderId,
-      status: 'created',
-      metadata: {
-        notes: {
-          type: 'wallet_deposit',
-          environment: appEnv,
-        },
-        appEnv,
-        ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
-        ...(razorpayKeyMode === 'test' ? { isRazorpayTestMode: true } : {}),
-        ...(selectedProvider === 'mock' ? { mockSignature } : {}),
-      },
-      isTest: resolvedIsTest,
-      ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
-      environment: appEnv,
-    });
-
-    return formatDepositIntentResponse(deposit, { isIdempotent: false, mockSignature });
+    return await finalizeDepositReservationFenced(
+      claimedReservation,
+      userId,
+      reservationToken,
+      {
+        orderId,
+        mockSignature,
+      }
+    );
   } finally {
     requestSettled = true;
     stopHeartbeat();
@@ -2077,12 +2078,23 @@ export const processDepositCredit = async ({
   authorizedBankApproval = false,
   adminId = null,
   verificationSource = '',
+  gatewayPaymentEvidence = null,
 }) => {
+  if (!isIntegrityIndexesReady()) {
+    const error = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw error;
+  }
+
   const depositId = deposit._id;
   const userId = deposit.user;
   // Always enforce authoritative amount strictly from database deposit record
   const depositAmount = deposit.amount;
-  const effectivePaymentId = paymentId || deposit.paymentId || undefined;
+  const effectivePaymentId = paymentId ? String(paymentId).trim() : deposit.paymentId ? String(deposit.paymentId).trim() : undefined;
+  const resolvedOrderId = effectiveOrderId ? String(effectiveOrderId).trim() : deposit.orderId ? String(deposit.orderId).trim() : '';
 
   // Never credit test/mock deposits onto live wallets or in production
   const { isStaging, isProduction } = resolveDeploymentEnv(process.env);
@@ -2093,6 +2105,47 @@ export const processDepositCredit = async ({
   ) {
     const precheckWallet = await getWalletByUserId(userId);
     assertNotTestToLiveDeposit(deposit, precheckWallet);
+  }
+
+  // Enforce authoritative Razorpay captured payment evidence before ANY Razorpay wallet mutation
+  let verifiedEvidence = gatewayPaymentEvidence;
+  if (!authorizedBankApproval && deposit.provider === 'razorpay') {
+    if (!effectivePaymentId) {
+      const error = new Error(
+        'Gateway payment ID is required before crediting a Razorpay deposit'
+      );
+      error.statusCode = 400;
+      error.code = 'ERR_PAYMENT_ID_REQUIRED';
+      throw error;
+    }
+
+    const expectedAmountPaise = Math.round(Number(depositAmount) * 100);
+    const expectedCurrency = String(deposit.currency || 'INR').toUpperCase();
+
+    if (verifiedEvidence?.verified) {
+      if (
+        String(verifiedEvidence.paymentId || '').trim() !== effectivePaymentId ||
+        String(verifiedEvidence.orderId || '').trim() !== resolvedOrderId ||
+        Number(verifiedEvidence.amount) !== expectedAmountPaise ||
+        String(verifiedEvidence.currency || '').toUpperCase() !== expectedCurrency ||
+        String(verifiedEvidence.status || '').toLowerCase() !== 'captured'
+      ) {
+        const error = new Error('Gateway capture evidence does not match deposit parameters');
+        error.statusCode = 400;
+        error.code = 'ERR_GATEWAY_EVIDENCE_MISMATCH';
+        throw error;
+      }
+    } else {
+      verifiedEvidence = await verifyRazorpayCapturedPaymentEvidence({
+        razorpay: getRazorpayInstance(),
+        orderId: resolvedOrderId,
+        paymentId: effectivePaymentId,
+        expectedAmountPaise,
+        expectedCurrency,
+        expectedUserId: userId,
+        requireLiveMode: isProduction,
+      });
+    }
   }
 
   // Prevent PENDING_VERIFICATION, ON_HOLD, REJECTED, or manual bank_transfer deposits
@@ -2426,7 +2479,16 @@ export const processDepositCredit = async ({
  * @param {string} depositReference
  * @returns {Promise<Object>}
  */
-export const reconcileDepositRecord = async (depositReference) => {
+export const reconcileDepositRecord = async (depositReference, options = {}) => {
+  if (!isIntegrityIndexesReady()) {
+    const error = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw error;
+  }
+
   const deposit = await Deposit.findOne({ depositReference });
   if (!deposit) {
     const error = new Error(`Deposit ${depositReference} not found`);
@@ -2438,13 +2500,14 @@ export const reconcileDepositRecord = async (depositReference) => {
   if (deposit.metadata?.reconciliationRequiresManualReview === true) {
     return {
       status: 'uncertain',
+      quarantined: true,
       message:
         'Deposit is quarantined for manual administrative reconciliation and cannot be automatically credited.',
       deposit,
     };
   }
 
-  if (['failed', 'REJECTED'].includes(deposit.status)) {
+  if (['failed', 'REJECTED', 'cancelled'].includes(deposit.status)) {
     return {
       status: 'unmodified',
       message: `Deposit in status ${deposit.status} does not require reconciliation`,
@@ -2453,9 +2516,122 @@ export const reconcileDepositRecord = async (depositReference) => {
   }
 
   const existingTx = await Transaction.findOne({ reference: depositReference });
+  const normalizedPaymentId = String(deposit.paymentId || '').trim();
+  const isCompletedDeposit = deposit.status === 'completed' || deposit.status === 'COMPLETED';
+
+  // Phase 3: Historical completed Razorpay deposits without paymentId must be quarantined
+  // and reported with full inconsistency diagnostics without modifying wallet balances.
+  if (isCompletedDeposit && deposit.provider === 'razorpay' && !normalizedPaymentId) {
+    const walletDoc = await safeFindWalletByUser(deposit.user);
+    const walletCredited = Boolean(
+      (Array.isArray(walletDoc?.processedOperations) &&
+        walletDoc.processedOperations.includes(depositReference)) ||
+        deposit.metadata?.walletCredited === true
+    );
+
+    const inconsistencies = ['MISSING_PAYMENT_ID'];
+    if (!existingTx) inconsistencies.push('MISSING_LEDGER_TRANSACTION');
+    if (walletCredited) inconsistencies.push('WALLET_CREDITED_WITHOUT_GATEWAY_PAYMENT_ID');
+
+    let gatewayCheck = null;
+    if (deposit.orderId && isRazorpayConfigured()) {
+      gatewayCheck = await resolveCapturedPaymentForRazorpayOrder({
+        razorpay: getRazorpayInstance(),
+        orderId: deposit.orderId,
+        expectedAmountPaise: Math.round(Number(deposit.amount) * 100),
+        expectedCurrency: deposit.currency || 'INR',
+        expectedUserId: deposit.user,
+      });
+      if (gatewayCheck && gatewayCheck.status !== 'captured') {
+        inconsistencies.push(
+          `GATEWAY_${String(gatewayCheck.status || 'UNKNOWN').toUpperCase()}: ${gatewayCheck.reason || ''}`.trim()
+        );
+      } else if (gatewayCheck?.status === 'captured') {
+        inconsistencies.push(
+          `GATEWAY_CAPTURED_PAYMENT_UNLINKED (${gatewayCheck.payment?.id || 'unknown'})`
+        );
+      }
+    } else if (!deposit.orderId) {
+      inconsistencies.push('MISSING_ORDER_ID');
+    } else {
+      inconsistencies.push('GATEWAY_VERIFICATION_UNAVAILABLE');
+    }
+
+    const quarantineReason =
+      'Completed Razorpay deposit lacks a verified gateway paymentId and cannot be validated automatically. Quarantined for manual audit without changing wallet balance.';
+
+    await dispatchQuarantineAlert({
+      withdrawal: {
+        _id: deposit._id,
+        withdrawalReference: deposit.depositReference,
+        amount: deposit.amount,
+        currency: deposit.currency || 'INR',
+        status: deposit.status,
+        user: deposit.user,
+        metadata: deposit.metadata,
+      },
+      reason: `${quarantineReason} Inconsistencies: ${inconsistencies.join('; ')}`,
+    });
+
+    const quarantineFields = {
+      'metadata.reconciliationRequiresManualReview': true,
+      'metadata.quarantineReason': 'COMPLETED_RAZORPAY_DEPOSIT_MISSING_PAYMENT_ID',
+      'metadata.reconciliationReason': quarantineReason,
+      'metadata.inconsistencies': inconsistencies,
+      ...(gatewayCheck
+        ? {
+            'metadata.gatewayReconciliationCheck': {
+              status: gatewayCheck.status,
+              orderStatus: gatewayCheck.orderStatus || gatewayCheck.order?.status || null,
+              attempts: gatewayCheck.order?.attempts ?? null,
+              checkedAt: new Date(),
+            },
+          }
+        : {}),
+      'metadata.quarantinedAt': new Date(),
+      'metadata.quarantineAlertDispatched': true,
+    };
+
+    await safeUpdateDepositMetadata(deposit._id, deposit, quarantineFields);
+
+    if (options.adminId) {
+      await persistAuditLog({
+        entityType: 'Deposit',
+        entityId: deposit._id,
+        operationReference: deposit.depositReference,
+        action: 'DEPOSIT_MISSING_PAYMENT_ID_QUARANTINE',
+        performedBy: options.adminId,
+        decision: 'QUARANTINE_DEPOSIT',
+        reason: `${quarantineReason} [${inconsistencies.join(', ')}]`,
+        stateBefore: {
+          status: deposit.status,
+          paymentId: deposit.paymentId || null,
+          walletBalance: walletDoc?.balance ?? null,
+        },
+        stateAfter: {
+          status: deposit.status,
+          quarantined: true,
+          inconsistencies,
+          walletBalance: walletDoc?.balance ?? null,
+        },
+        ipAddress: options.ipAddress || '',
+      });
+    }
+
+    return {
+      status: 'uncertain',
+      quarantined: true,
+      inconsistent: true,
+      anomaly: 'COMPLETED_DEPOSIT_MISSING_PAYMENT_ID',
+      inconsistencies,
+      message: quarantineReason,
+      deposit,
+      transaction: existingTx || null,
+    };
+  }
 
   // Fully consistent case: already-completed deposit with ledger entry is preserved read-only
-  if ((deposit.status === 'completed' || deposit.status === 'COMPLETED') && existingTx) {
+  if (isCompletedDeposit && existingTx) {
     return {
       status: 'consistent',
       message: 'Deposit is fully consistent with ledger and wallet',
@@ -2471,6 +2647,46 @@ export const reconcileDepositRecord = async (depositReference) => {
   const walletAlreadyCredited =
     (Array.isArray(wallet.processedOperations) && wallet.processedOperations.includes(depositRef)) ||
     deposit.metadata?.walletCredited === true;
+
+  // Guard Case 1 & Case 2: if a Razorpay deposit lacks paymentId but has partial ledger/wallet state,
+  // quarantine without touching wallet balance or marking it safely completed.
+  if ((existingTx || walletAlreadyCredited) && deposit.provider === 'razorpay' && !normalizedPaymentId) {
+    const inconsistencies = ['MISSING_PAYMENT_ID'];
+    if (!existingTx) inconsistencies.push('MISSING_LEDGER_TRANSACTION');
+    if (walletAlreadyCredited) inconsistencies.push('WALLET_CREDITED_WITHOUT_GATEWAY_PAYMENT_ID');
+    const quarantineReason =
+      'Razorpay deposit with partial wallet/ledger state is missing paymentId; quarantined without altering wallet balance.';
+    await dispatchQuarantineAlert({
+      withdrawal: {
+        _id: deposit._id,
+        withdrawalReference: deposit.depositReference,
+        amount: deposit.amount,
+        currency: deposit.currency || 'INR',
+        status: deposit.status,
+        user: deposit.user,
+        metadata: deposit.metadata,
+      },
+      reason: `${quarantineReason} Inconsistencies: ${inconsistencies.join('; ')}`,
+    });
+    await safeUpdateDepositMetadata(deposit._id, deposit, {
+      'metadata.reconciliationRequiresManualReview': true,
+      'metadata.quarantineReason': 'PARTIAL_RAZORPAY_DEPOSIT_MISSING_PAYMENT_ID',
+      'metadata.reconciliationReason': quarantineReason,
+      'metadata.inconsistencies': inconsistencies,
+      'metadata.quarantinedAt': new Date(),
+      'metadata.quarantineAlertDispatched': true,
+    });
+    return {
+      status: 'uncertain',
+      quarantined: true,
+      inconsistent: true,
+      anomaly: 'MISSING_PAYMENT_ID',
+      inconsistencies,
+      message: quarantineReason,
+      deposit,
+      transaction: existingTx || null,
+    };
+  }
 
   // Case 1: Transaction ledger entry exists, but deposit document status was not marked completed
   if (existingTx && deposit.status !== 'completed') {
@@ -2653,17 +2869,175 @@ export const reconcileDepositRecord = async (depositReference) => {
   }
 
   // Case 3: Wallet was NOT credited and ledger record is missing.
-  // Security: NEVER create a new wallet credit for an unverified deposit (PENDING_VERIFICATION,
-  // ON_HOLD, created, or unapproved bank_transfer). Only recover an already-authorized credit.
+  // Security:
+  // - NEVER auto-credit pending/created Razorpay deposits from DB state alone; require authoritative gateway capture evidence.
+  // - NEVER create a new wallet credit for unapproved bank_transfer or cancelled/failed deposits.
   if (!walletAlreadyCredited && !existingTx) {
-    const isAuthorizedPendingGateway =
-      deposit.status === 'pending' && deposit.provider !== 'bank_transfer';
+    if (deposit.provider === 'razorpay') {
+      if (!['created', 'pending', 'completed', 'COMPLETED'].includes(deposit.status)) {
+        return {
+          status: 'unmodified',
+          message: `Deposit in status ${deposit.status} cannot be credited by reconciliation`,
+          deposit,
+        };
+      }
+
+      const { isProduction: recProd } = resolveDeploymentEnv(process.env);
+      const expectedAmountPaise = Math.round(Number(deposit.amount) * 100);
+      const expectedCurrency = deposit.currency || 'INR';
+
+      let verifiedEvidence = null;
+      if (normalizedPaymentId) {
+        try {
+          verifiedEvidence = await verifyRazorpayCapturedPaymentEvidence({
+            razorpay: getRazorpayInstance(),
+            orderId: deposit.orderId,
+            paymentId: normalizedPaymentId,
+            expectedAmountPaise,
+            expectedCurrency,
+            expectedUserId: deposit.user,
+            requireLiveMode: recProd,
+          });
+        } catch (verifyErr) {
+          if (verifyErr.isGatewayError || verifyErr.isTimeout) {
+            throw verifyErr;
+          }
+          // Non-captured / mismatched / refunded: quarantine without crediting
+          const quarantineReason = `Gateway verification failed during reconciliation: ${verifyErr.message}`;
+          await safeUpdateDepositMetadata(deposit._id, deposit, {
+            'metadata.reconciliationRequiresManualReview': true,
+            'metadata.quarantineReason': verifyErr.code || 'RAZORPAY_VERIFICATION_REJECTED',
+            'metadata.reconciliationReason': quarantineReason,
+            'metadata.quarantinedAt': new Date(),
+          });
+          return {
+            status: 'uncertain',
+            quarantined: true,
+            message: quarantineReason,
+            deposit,
+          };
+        }
+      } else {
+        const gatewayOutcome = await resolveCapturedPaymentForRazorpayOrder({
+          razorpay: getRazorpayInstance(),
+          orderId: deposit.orderId,
+          expectedAmountPaise,
+          expectedCurrency,
+          expectedUserId: deposit.user,
+          requireLiveMode: recProd,
+        });
+
+        if (gatewayOutcome.status === 'gateway_timeout' || gatewayOutcome.status === 'gateway_error') {
+          const err = new Error(gatewayOutcome.reason || 'Razorpay verification timed out or failed');
+          err.statusCode = gatewayOutcome.status === 'gateway_timeout' ? 504 : 503;
+          throw err;
+        }
+
+        if (gatewayOutcome.status === 'gateway_unavailable') {
+          if (recProd) {
+            const err = new Error('Razorpay gateway is unavailable for production reconciliation');
+            err.statusCode = 503;
+            throw err;
+          }
+          return {
+            status: 'unmodified',
+            message: 'Cannot recover Razorpay deposit without gateway verification (gateway unavailable)',
+            deposit,
+          };
+        }
+
+        if (gatewayOutcome.status === 'unpaid' || gatewayOutcome.status === 'not_captured') {
+          return {
+            status: 'unmodified',
+            message: gatewayOutcome.reason || 'Razorpay order has no captured payment; wallet not credited',
+            deposit,
+          };
+        }
+
+        if (gatewayOutcome.status !== 'captured' || !gatewayOutcome.payment?.id) {
+          const quarantineReason =
+            gatewayOutcome.reason || 'Razorpay order reconciliation anomaly detected; manual review required';
+          await dispatchQuarantineAlert({
+            withdrawal: {
+              _id: deposit._id,
+              withdrawalReference: deposit.depositReference,
+              amount: deposit.amount,
+              currency: deposit.currency || 'INR',
+              status: deposit.status,
+              user: deposit.user,
+              metadata: deposit.metadata,
+            },
+            reason: quarantineReason,
+          });
+          await safeUpdateDepositMetadata(deposit._id, deposit, {
+            'metadata.reconciliationRequiresManualReview': true,
+            'metadata.quarantineReason': `GATEWAY_${String(gatewayOutcome.status).toUpperCase()}`,
+            'metadata.reconciliationReason': quarantineReason,
+            'metadata.quarantinedAt': new Date(),
+            'metadata.quarantineAlertDispatched': true,
+          });
+          return {
+            status: 'uncertain',
+            quarantined: true,
+            message: quarantineReason,
+            deposit,
+          };
+        }
+
+        verifiedEvidence = {
+          verified: true,
+          paymentId: String(gatewayOutcome.payment.id).trim(),
+          orderId: deposit.orderId,
+          amount: Number(gatewayOutcome.payment.amount),
+          currency: String(gatewayOutcome.payment.currency || expectedCurrency).toUpperCase(),
+          status: 'captured',
+          raw: gatewayOutcome.payment,
+        };
+      }
+
+      if (deposit.status === 'created' || deposit.status === 'pending') {
+        const credited = await processDepositCredit({
+          deposit,
+          paymentId: verifiedEvidence.paymentId,
+          effectiveOrderId: deposit.orderId,
+          gatewayPaymentEvidence: verifiedEvidence,
+        });
+        if (options.adminId) {
+          await persistAuditLog({
+            entityType: 'Deposit',
+            entityId: deposit._id,
+            operationReference: deposit.depositReference,
+            action: 'DEPOSIT_RECONCILE_RECOVERY',
+            performedBy: options.adminId,
+            decision: 'RECOVER_DEPOSIT',
+            reason: `Recovered pending Razorpay deposit using verified captured payment ${verifiedEvidence.paymentId}`,
+            stateBefore: { status: 'pending', paymentId: deposit.paymentId || null },
+            stateAfter: {
+              status: 'completed',
+              paymentId: verifiedEvidence.paymentId,
+              walletBalance: credited.wallet?.balance ?? null,
+            },
+            ipAddress: options.ipAddress || '',
+          });
+        }
+        return {
+          status: 'recovered',
+          message: 'Pending deposit successfully completed and credited after gateway verification',
+          deposit: credited.deposit,
+          wallet: credited.wallet,
+        };
+      }
+    }
+
+    const isAuthorizedPendingMock =
+      deposit.status === 'pending' && deposit.provider === 'mock';
     const isAuthorizedCompletedCredit =
       (deposit.status === 'completed' || deposit.status === 'COMPLETED') &&
-      (deposit.provider !== 'bank_transfer' ||
+      (deposit.provider === 'mock' ||
+        (deposit.provider === 'razorpay' && Boolean(normalizedPaymentId)) ||
         Boolean(deposit.reviewedBy && deposit.metadata?.verificationSource));
 
-    if (!isAuthorizedPendingGateway && !isAuthorizedCompletedCredit) {
+    if (!isAuthorizedPendingMock && !isAuthorizedCompletedCredit) {
       return {
         status: 'unmodified',
         message: `Deposit in status ${deposit.status} is unverified and cannot be credited by reconciliation`,
@@ -2774,6 +3148,15 @@ export const verifyDeposit = async (
   userId,
   { depositReference, orderId, paymentId, signature }
 ) => {
+  if (!isIntegrityIndexesReady()) {
+    const error = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw error;
+  }
+
   // 1. Fetch deposit record
   const deposit = await Deposit.findOne({ depositReference });
   if (!deposit) {
@@ -2832,8 +3215,6 @@ export const verifyDeposit = async (
     throw error;
   }
 
-  await assertUniqueDepositPaymentId(deposit._id, paymentId);
-
   // 4. Verify cryptographic signature according to provider
   let isSignatureValid = false;
   const effectiveOrderId = orderId || deposit.orderId;
@@ -2850,10 +3231,19 @@ export const verifyDeposit = async (
     throw error;
   }
 
+  if (deposit.provider === 'razorpay' && (!paymentId || !String(paymentId).trim())) {
+    const error = new Error('Gateway payment ID is required for Razorpay verification');
+    error.statusCode = 400;
+    error.code = 'ERR_PAYMENT_ID_REQUIRED';
+    throw error;
+  }
+
+  const normalizedPaymentId = paymentId ? String(paymentId).trim() : '';
+
   if (deposit.provider === 'razorpay') {
     isSignatureValid = verifyPaymentSignature({
       orderId: effectiveOrderId,
-      paymentId: paymentId || '',
+      paymentId: normalizedPaymentId,
       signature,
     });
   } else if (deposit.provider === 'mock') {
@@ -2909,11 +3299,31 @@ export const verifyDeposit = async (
     throw error;
   }
 
+  await assertUniqueDepositPaymentId(deposit._id, paymentId);
+
+  // 4b. For Razorpay, valid signature alone is NOT proof of capture:
+  // verify independently with Razorpay API that paymentId is captured, unrefunded,
+  // and matches orderId, amount (paise), currency, user, and environment.
+  let gatewayPaymentEvidence = null;
+  if (deposit.provider === 'razorpay') {
+    const { isProduction } = resolveDeploymentEnv(process.env);
+    gatewayPaymentEvidence = await verifyRazorpayCapturedPaymentEvidence({
+      razorpay: getRazorpayInstance(),
+      orderId: effectiveOrderId,
+      paymentId: normalizedPaymentId,
+      expectedAmountPaise: Math.round(Number(deposit.amount) * 100),
+      expectedCurrency: deposit.currency || 'INR',
+      expectedUserId: userId,
+      requireLiveMode: isProduction,
+    });
+  }
+
   // 5. Delegate to atomic single-winner deposit credit processor
   return processDepositCredit({
     deposit,
-    paymentId,
+    paymentId: normalizedPaymentId || paymentId,
     effectiveOrderId,
+    gatewayPaymentEvidence,
   });
 };
 

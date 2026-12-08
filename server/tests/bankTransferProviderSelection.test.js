@@ -108,15 +108,54 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
     origTransactionFindOneAndUpdate = Transaction.findOneAndUpdate;
     origAuditLogCreate = AuditLog.create;
 
+    const rzpOrders = new Map();
     const rzpInstance = getRazorpayInstance();
     if (rzpInstance?.orders) {
       origRzpOrdersCreate = rzpInstance.orders.create;
-      rzpInstance.orders.create = async ({ amount }) => ({
-        id: `order_rzp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        amount,
-        currency: 'INR',
-        status: 'created',
+      rzpInstance.orders.create = async ({ amount, currency = 'INR', notes = {} }) => {
+        const order = {
+          id: `order_rzp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          amount,
+          currency,
+          notes,
+          status: 'created',
+        };
+        rzpOrders.set(order.id, order);
+        return order;
+      };
+      rzpInstance.orders.fetch = async (orderId) =>
+        rzpOrders.get(orderId) || { id: orderId, amount: 75000, currency: 'INR', status: 'paid' };
+      rzpInstance.orders.fetchPayments = async (orderId) => ({
+        entity: 'collection',
+        count: 1,
+        items: [
+          {
+            id: `pay_mock_${orderId}`,
+            order_id: orderId,
+            amount: rzpOrders.get(orderId)?.amount ?? 75000,
+            currency: rzpOrders.get(orderId)?.currency ?? 'INR',
+            notes: rzpOrders.get(orderId)?.notes ?? {},
+            status: 'captured',
+            captured: true,
+            amount_refunded: 0,
+          },
+        ],
       });
+    }
+    if (rzpInstance?.payments) {
+      rzpInstance.payments.fetch = async (paymentId) => {
+        const recentOrder = Array.from(rzpOrders.values()).pop();
+        return {
+          id: paymentId,
+          order_id: recentOrder?.id || 'order_rzp_mock',
+          amount: recentOrder?.amount ?? 75000,
+          currency: recentOrder?.currency ?? 'INR',
+          notes: recentOrder?.notes ?? {},
+          status: 'captured',
+          captured: true,
+          amount_refunded: 0,
+        };
+      };
     }
 
     await new Promise((resolve) => {
@@ -549,7 +588,7 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
           'Content-Type': 'application/json',
           Authorization: `Bearer ${userToken}`,
         },
-        body: JSON.stringify({ amount: 500, provider: 'mock' }),
+        body: JSON.stringify({ amount: 500, provider: 'mock', idempotencyKey: 'vis_prod_mock_01' }),
       });
       assert.strictEqual(prodMockRes.status, 403);
       const prodData = await prodMockRes.json();
@@ -562,7 +601,7 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
           'Content-Type': 'application/json',
           Authorization: `Bearer ${userToken}`,
         },
-        body: JSON.stringify({ amount: 500, provider: 'mock' }),
+        body: JSON.stringify({ amount: 500, provider: 'mock', idempotencyKey: 'vis_dev_mock_01' }),
       });
       assert.strictEqual(devMockRes.status, 201);
     });

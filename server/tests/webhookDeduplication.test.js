@@ -22,6 +22,7 @@ import {
   resolveQuarantinedWebhookEventAdmin,
 } from '../src/services/webhookReconciliationService.js';
 import { handleWebhook } from '../src/controllers/paymentController.js';
+import { setRazorpayInstance } from '../src/config/razorpay.js';
 
 describe('MAT-22 — Payment Webhook Event Deduplication & Concurrency Tests', () => {
   const userId = new mongoose.Types.ObjectId().toString();
@@ -69,7 +70,71 @@ describe('MAT-22 — Payment Webhook Event Deduplication & Concurrency Tests', (
     webhookEvents = new Map();
 
     process.env.RAZORPAY_WEBHOOK_SECRET = testWebhookSecret;
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_webhook_dedup_key_123';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_test_webhook_dedup_secret_456';
     process.env.JWT_SECRET = 'test_jwt_secret_minimum_32_characters_here';
+
+    setRazorpayInstance({
+      orders: {
+        fetch: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          const pay = payments.get(orderId);
+          const rec = dep || pay;
+          return {
+            id: orderId,
+            amount: rec ? Math.round(rec.amount * 100) : 50000,
+            currency: rec?.currency || 'INR',
+            status: 'paid',
+          };
+        },
+        fetchPayments: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          const pay = payments.get(orderId);
+          const rec = dep || pay;
+          if (!rec) return { entity: 'collection', count: 0, items: [] };
+          const matchingEvt = Array.from(webhookEvents.values()).find((e) => e.orderId === orderId);
+          return {
+            entity: 'collection',
+            count: 1,
+            items: [
+              {
+                id: matchingEvt?.paymentId || rec.paymentId || `pay_${orderId}`,
+                order_id: orderId,
+                amount: Math.round(rec.amount * 100),
+                currency: rec.currency || 'INR',
+                notes: { userId: String(rec.user) },
+                status: 'captured',
+                captured: true,
+                amount_refunded: 0,
+              },
+            ],
+          };
+        },
+      },
+      payments: {
+        fetch: async (paymentId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.paymentId === paymentId);
+          const pay = Array.from(payments.values()).find((p) => p.paymentId === paymentId);
+          const evt = Array.from(webhookEvents.values()).find((e) => e.paymentId === paymentId);
+          const orderId = dep?.orderId || pay?.orderId || evt?.orderId || Array.from(deposits.values()).pop()?.orderId || Array.from(payments.values()).pop()?.orderId || '';
+          const rec =
+            dep ||
+            pay ||
+            Array.from(deposits.values()).find((d) => d.orderId === orderId) ||
+            payments.get(orderId);
+          return {
+            id: paymentId,
+            order_id: orderId,
+            amount: rec ? Math.round(rec.amount * 100) : 50000,
+            currency: rec?.currency || 'INR',
+            notes: { userId: String(rec?.user || userId) },
+            status: 'captured',
+            captured: true,
+            amount_refunded: 0,
+          };
+        },
+      },
+    });
 
     // Initialize user wallet
     wallets.set(userId, {
@@ -336,6 +401,9 @@ describe('MAT-22 — Payment Webhook Event Deduplication & Concurrency Tests', (
   });
 
   afterEach(() => {
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
+    setRazorpayInstance(null);
     WebhookEvent.create = origWebhookEventCreate;
     WebhookEvent.findOne = origWebhookEventFindOne;
     WebhookEvent.findOneAndUpdate = origWebhookEventFindOneAndUpdate;
@@ -622,6 +690,7 @@ describe('MAT-22 — Payment Webhook Event Deduplication & Concurrency Tests', (
       eventType: 'payment.captured',
       status: 'processing',
       orderId,
+      paymentId: 'pay_retry_succ',
       attempts: 1,
       firstReceivedAt: stuckTimestamp,
       lastReceivedAt: stuckTimestamp,
@@ -874,7 +943,71 @@ describe('MAT-25 — In-Flight Acknowledgement Race, Stale Recovery & Out-of-Ord
     webhookEvents = new Map();
 
     process.env.RAZORPAY_WEBHOOK_SECRET = testWebhookSecret;
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_webhook_dedup_key_123';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_test_webhook_dedup_secret_456';
     process.env.JWT_SECRET = 'test_jwt_secret_minimum_32_characters_here';
+
+    setRazorpayInstance({
+      orders: {
+        fetch: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          const pay = payments.get(orderId);
+          const rec = dep || pay;
+          return {
+            id: orderId,
+            amount: rec ? Math.round(rec.amount * 100) : 50000,
+            currency: rec?.currency || 'INR',
+            status: 'paid',
+          };
+        },
+        fetchPayments: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          const pay = payments.get(orderId);
+          const rec = dep || pay;
+          if (!rec) return { entity: 'collection', count: 0, items: [] };
+          const matchingEvt = Array.from(webhookEvents.values()).find((e) => e.orderId === orderId);
+          return {
+            entity: 'collection',
+            count: 1,
+            items: [
+              {
+                id: matchingEvt?.paymentId || rec.paymentId || `pay_${orderId}`,
+                order_id: orderId,
+                amount: Math.round(rec.amount * 100),
+                currency: rec.currency || 'INR',
+                notes: { userId: String(rec.user) },
+                status: 'captured',
+                captured: true,
+                amount_refunded: 0,
+              },
+            ],
+          };
+        },
+      },
+      payments: {
+        fetch: async (paymentId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.paymentId === paymentId);
+          const pay = Array.from(payments.values()).find((p) => p.paymentId === paymentId);
+          const evt = Array.from(webhookEvents.values()).find((e) => e.paymentId === paymentId);
+          const orderId = dep?.orderId || pay?.orderId || evt?.orderId || Array.from(deposits.values()).pop()?.orderId || Array.from(payments.values()).pop()?.orderId || '';
+          const rec =
+            dep ||
+            pay ||
+            Array.from(deposits.values()).find((d) => d.orderId === orderId) ||
+            payments.get(orderId);
+          return {
+            id: paymentId,
+            order_id: orderId,
+            amount: rec ? Math.round(rec.amount * 100) : 50000,
+            currency: rec?.currency || 'INR',
+            notes: { userId: String(rec?.user || userId) },
+            status: 'captured',
+            captured: true,
+            amount_refunded: 0,
+          };
+        },
+      },
+    });
 
     wallets.set(userId, {
       _id: walletId,
@@ -1244,6 +1377,7 @@ describe('MAT-25 — In-Flight Acknowledgement Race, Stale Recovery & Out-of-Ord
       eventType: 'payment.captured',
       status: 'processing',
       orderId,
+      paymentId: 'pay_retry_succ',
       attempts: 1,
       lastReceivedAt: new Date(Date.now() - 5000), // Active in-flight
       createdAt: new Date(Date.now() - 5000),
@@ -1430,6 +1564,7 @@ describe('MAT-25 — In-Flight Acknowledgement Race, Stale Recovery & Out-of-Ord
       eventType: 'payment.captured',
       status: 'processing',
       orderId,
+      paymentId: 'pay_retry_succ',
       attempts: 1,
       lastReceivedAt: staleTime,
       createdAt: staleTime,
@@ -1654,7 +1789,71 @@ describe('MAT-27 — Failed Webhook Recovery & Concurrency Safety Tests', () => 
     webhookEvents = new Map();
 
     process.env.RAZORPAY_WEBHOOK_SECRET = testWebhookSecret;
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_webhook_dedup_key_123';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_test_webhook_dedup_secret_456';
     process.env.JWT_SECRET = 'test_jwt_secret_minimum_32_characters_here';
+
+    setRazorpayInstance({
+      orders: {
+        fetch: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          const pay = payments.get(orderId);
+          const rec = dep || pay;
+          return {
+            id: orderId,
+            amount: rec ? Math.round(rec.amount * 100) : 50000,
+            currency: rec?.currency || 'INR',
+            status: 'paid',
+          };
+        },
+        fetchPayments: async (orderId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+          const pay = payments.get(orderId);
+          const rec = dep || pay;
+          if (!rec) return { entity: 'collection', count: 0, items: [] };
+          const matchingEvt = Array.from(webhookEvents.values()).find((e) => e.orderId === orderId);
+          return {
+            entity: 'collection',
+            count: 1,
+            items: [
+              {
+                id: matchingEvt?.paymentId || rec.paymentId || `pay_${orderId}`,
+                order_id: orderId,
+                amount: Math.round(rec.amount * 100),
+                currency: rec.currency || 'INR',
+                notes: { userId: String(rec.user) },
+                status: 'captured',
+                captured: true,
+                amount_refunded: 0,
+              },
+            ],
+          };
+        },
+      },
+      payments: {
+        fetch: async (paymentId) => {
+          const dep = Array.from(deposits.values()).find((d) => d.paymentId === paymentId);
+          const pay = Array.from(payments.values()).find((p) => p.paymentId === paymentId);
+          const evt = Array.from(webhookEvents.values()).find((e) => e.paymentId === paymentId);
+          const orderId = dep?.orderId || pay?.orderId || evt?.orderId || Array.from(deposits.values()).pop()?.orderId || Array.from(payments.values()).pop()?.orderId || '';
+          const rec =
+            dep ||
+            pay ||
+            Array.from(deposits.values()).find((d) => d.orderId === orderId) ||
+            payments.get(orderId);
+          return {
+            id: paymentId,
+            order_id: orderId,
+            amount: rec ? Math.round(rec.amount * 100) : 50000,
+            currency: rec?.currency || 'INR',
+            notes: { userId: String(rec?.user || userId) },
+            status: 'captured',
+            captured: true,
+            amount_refunded: 0,
+          };
+        },
+      },
+    });
 
     wallets.set(userId, {
       _id: walletId,
@@ -2691,9 +2890,67 @@ describe('MAT-28 — Admin Webhook Quarantine Management & Audit Trail Tests', (
       populate: () => Promise.resolve(null),
       then: (resolve) => resolve(null),
     });
+
+    process.env.RAZORPAY_KEY_ID = 'rzp_test_admin_quarantine_rec_123';
+    process.env.RAZORPAY_KEY_SECRET = 'rzp_test_admin_quarantine_sec_456';
+    setRazorpayInstance({
+      orders: {
+        fetch: async (orderId) => {
+          const dep = Array.from(testDeposits.values()).find((d) => d.orderId === orderId);
+          return {
+            id: orderId,
+            amount: dep ? Math.round(dep.amount * 100) : 50000,
+            currency: dep?.currency || 'INR',
+            status: 'paid',
+          };
+        },
+        fetchPayments: async (orderId) => {
+          const dep = Array.from(testDeposits.values()).find((d) => d.orderId === orderId);
+          if (!dep) return { entity: 'collection', count: 0, items: [] };
+          const matchingEvt = Array.from(quarantinedEvents.values()).find((e) => e.orderId === orderId);
+          return {
+            entity: 'collection',
+            count: 1,
+            items: [
+              {
+                id: matchingEvt?.paymentId || `pay_rec_${orderId}`,
+                order_id: orderId,
+                amount: Math.round(dep.amount * 100),
+                currency: dep.currency || 'INR',
+                notes: { userId: String(dep.user) },
+                status: 'captured',
+                captured: true,
+                amount_refunded: 0,
+              },
+            ],
+          };
+        },
+      },
+      payments: {
+        fetch: async (paymentId) => {
+          const matchingEvt = Array.from(quarantinedEvents.values()).find((e) => e.paymentId === paymentId);
+          const dep = matchingEvt
+            ? Array.from(testDeposits.values()).find((d) => d.orderId === matchingEvt.orderId)
+            : Array.from(testDeposits.values())[0];
+          return {
+            id: paymentId,
+            order_id: dep?.orderId || matchingEvt?.orderId || '',
+            amount: dep ? Math.round(dep.amount * 100) : 50000,
+            currency: dep?.currency || 'INR',
+            notes: { userId: String(dep?.user || testUserId) },
+            status: 'captured',
+            captured: true,
+            amount_refunded: 0,
+          };
+        },
+      },
+    });
   });
 
   afterEach(() => {
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
+    setRazorpayInstance(null);
     User.findById = origUserFindById;
     WebhookEvent.find = origWebhookEventFind;
     WebhookEvent.countDocuments = origWebhookEventCountDocuments;

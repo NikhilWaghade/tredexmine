@@ -132,8 +132,6 @@ const depositSchema = new mongoose.Schema(
     idempotencyKey: {
       type: String,
       trim: true,
-      sparse: true,
-      index: true,
     },
     reservationToken: {
       type: String,
@@ -181,7 +179,7 @@ const depositSchema = new mongoose.Schema(
 // Compound index for querying user deposits ordered by recency
 depositSchema.index({ user: 1, createdAt: -1 });
 // Unique sparse index for UTR to prevent duplicate bank deposits
-depositSchema.index({ utr: 1 }, { unique: true, sparse: true });
+depositSchema.index({ utr: 1 }, { name: 'utr_1', unique: true, sparse: true });
 // Enforce uniqueness for non-empty gateway payment IDs without colliding on null fields
 depositSchema.index(
   { paymentId: 1 },

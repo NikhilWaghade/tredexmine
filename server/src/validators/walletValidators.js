@@ -15,7 +15,9 @@ export const validateDepositIntent = (req, res, next) => {
   }
 
   const errors = [];
-  const { amount, provider, idempotencyKey } = req.body;
+  const { amount, provider } = req.body;
+  const idempotencyKey =
+    req.body.idempotencyKey ?? req.headers?.['idempotency-key'] ?? req.headers?.['x-idempotency-key'];
 
   // Disallow client attempting to dictate status, reference, or balance
   if ('status' in req.body || 'depositReference' in req.body || 'balance' in req.body) {
@@ -40,13 +42,16 @@ export const validateDepositIntent = (req, res, next) => {
     }
   }
 
-  // Validate idempotencyKey if provided
-  if (idempotencyKey !== undefined && idempotencyKey !== null) {
-    if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length === 0) {
-      errors.push('Idempotency key must be a non-empty string');
-    } else if (idempotencyKey.trim().length > 255) {
-      errors.push('Idempotency key cannot exceed 255 characters');
-    }
+  // Require mandatory idempotencyKey for all new deposit intents so fenced reservation cannot be bypassed
+  if (
+    idempotencyKey === undefined ||
+    idempotencyKey === null ||
+    typeof idempotencyKey !== 'string' ||
+    idempotencyKey.trim().length === 0
+  ) {
+    errors.push('Idempotency key is required for deposit intent');
+  } else if (idempotencyKey.trim().length > 255) {
+    errors.push('Idempotency key cannot exceed 255 characters');
   }
 
   if (errors.length > 0) {

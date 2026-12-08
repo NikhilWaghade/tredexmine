@@ -157,6 +157,8 @@ export function WalletPage() {
   const depositLockRef = useRef(false);
   const depositAttemptRef = useRef({ key: null, signature: null });
 
+  const DEPOSIT_ATTEMPT_STORAGE_KEY = 'minetrades_active_deposit_attempt';
+
   const getOrCreateDepositIdempotencyKey = useCallback((provider, amountNum) => {
     const signature = `${provider}:${amountNum}`;
     if (
@@ -165,13 +167,38 @@ export function WalletPage() {
     ) {
       return depositAttemptRef.current.key;
     }
+    try {
+      const saved = sessionStorage.getItem(DEPOSIT_ATTEMPT_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.key && parsed?.signature === signature) {
+          depositAttemptRef.current = { key: parsed.key, signature };
+          return parsed.key;
+        }
+      }
+    } catch {
+      // Ignore storage access errors in restricted browsers
+    }
     const nextKey = `dep_intent_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
     depositAttemptRef.current = { key: nextKey, signature };
+    try {
+      sessionStorage.setItem(
+        DEPOSIT_ATTEMPT_STORAGE_KEY,
+        JSON.stringify({ key: nextKey, signature })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
     return nextKey;
   }, []);
 
   const resetDepositAttempt = useCallback(() => {
     depositAttemptRef.current = { key: null, signature: null };
+    try {
+      sessionStorage.removeItem(DEPOSIT_ATTEMPT_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
   }, []);
 
   useEffect(() => {
@@ -574,7 +601,10 @@ export function WalletPage() {
                 throw new Error(verifyRes.message || 'Deposit verification failed');
               }
             } catch (verifyErr) {
-              resetDepositAttempt();
+              const verifyStatus = verifyErr.response?.status;
+              if (verifyStatus && verifyStatus >= 400 && verifyStatus < 500 && verifyStatus !== 408 && verifyStatus !== 429) {
+                resetDepositAttempt();
+              }
               setFeedback({
                 type: 'error',
                 message: verifyErr.response?.data?.message || verifyErr.message || 'Deposit verification failed',

@@ -674,19 +674,71 @@ describe('Hostinger Staging Readiness & Financial Isolation Tests', () => {
         isActive: true,
       });
 
+      const rzpOrders = new Map();
       setRazorpayInstance({
         orders: {
-          create: async ({ amount, currency, receipt }) => {
+          create: async ({ amount, currency, receipt, notes = {} }) => {
             orderSeq += 1;
-            return {
+            const ord = {
               id: `order_rzp_test_${orderSeq}`,
               amount,
               currency,
               receipt,
+              notes,
               status: 'created',
             };
+            rzpOrders.set(ord.id, ord);
+            return ord;
           },
           all: async () => ({ entity: 'collection', count: 0, items: [] }),
+          fetch: async (orderId) =>
+            rzpOrders.get(orderId) || { id: orderId, status: 'paid', currency: 'INR' },
+          fetchPayments: async (orderId) => {
+            const ord = rzpOrders.get(orderId);
+            const dep = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+            const pay = Array.from(payments.values()).find((p) => p.orderId === orderId);
+            const rec = dep || pay;
+            if (!ord && !rec) return { entity: 'collection', count: 0, items: [] };
+            return {
+              entity: 'collection',
+              count: 1,
+              items: [
+                {
+                  id: rec?.paymentId || `pay_stg_${orderId}`,
+                  order_id: orderId,
+                  amount: ord?.amount ?? Math.round((rec?.amount || 0) * 100),
+                  currency: rec?.currency || ord?.currency || 'INR',
+                  notes: ord?.notes || { userId: String(rec?.user || userId) },
+                  status: 'captured',
+                  captured: true,
+                  amount_refunded: 0,
+                },
+              ],
+            };
+          },
+        },
+        payments: {
+          fetch: async (paymentId) => {
+            const matchedDep = Array.from(deposits.values()).find((d) => d.paymentId === paymentId);
+            const matchedPay = Array.from(payments.values()).find((p) => p.paymentId === paymentId);
+            const fallbackRec = paymentId.includes('plan')
+              ? Array.from(payments.values()).pop() || Array.from(deposits.values()).pop()
+              : Array.from(deposits.values()).find((d) => ['created', 'pending'].includes(d.status)) ||
+                Array.from(deposits.values()).pop() ||
+                Array.from(payments.values()).pop();
+            const rec = matchedDep || matchedPay || fallbackRec;
+            const ord = rec ? rzpOrders.get(rec.orderId) : Array.from(rzpOrders.values()).pop();
+            return {
+              id: paymentId,
+              order_id: rec?.orderId || ord?.id || '',
+              amount: ord?.amount ?? Math.round((rec?.amount || 0) * 100),
+              currency: rec?.currency || ord?.currency || 'INR',
+              notes: ord?.notes || { userId: String(rec?.user || userId) },
+              status: 'captured',
+              captured: true,
+              amount_refunded: 0,
+            };
+          },
         },
       });
 
@@ -1294,7 +1346,35 @@ describe('Hostinger Staging Readiness & Financial Isolation Tests', () => {
         balanceBefore: 0,
         balanceAfter: 300,
       });
-      const consistentRes = await reconcileDepositRecord(completedHist.depositReference);
+      const quarantinedMissingPidRes = await reconcileDepositRecord(completedHist.depositReference);
+      assert.strictEqual(quarantinedMissingPidRes.status, 'uncertain');
+      assert.strictEqual(quarantinedMissingPidRes.quarantined, true);
+      assert.strictEqual(quarantinedMissingPidRes.anomaly, 'COMPLETED_DEPOSIT_MISSING_PAYMENT_ID');
+
+      const completedHistWithPid = await Deposit.create({
+        user: userId,
+        wallet: wallets.get(String(userId))._id,
+        amount: 300,
+        currency: 'INR',
+        depositReference: 'DEP-HIST-COMPLETED-WITH-PID-01',
+        provider: 'razorpay',
+        orderId: 'order_hist_completed_pid_01',
+        paymentId: 'pay_hist_completed_legit_01',
+        status: 'completed',
+        isTest: false,
+        metadata: {},
+      });
+      await Transaction.create({
+        user: userId,
+        wallet: wallets.get(String(userId))._id,
+        type: 'credit',
+        amount: 300,
+        status: 'completed',
+        reference: completedHistWithPid.depositReference,
+        balanceBefore: 0,
+        balanceAfter: 300,
+      });
+      const consistentRes = await reconcileDepositRecord(completedHistWithPid.depositReference);
       assert.strictEqual(consistentRes.status, 'consistent');
 
       const ambiguousPay = await Payment.create({

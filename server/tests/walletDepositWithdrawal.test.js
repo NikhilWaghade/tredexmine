@@ -199,8 +199,10 @@ describe('Wallet Deposit, Withdrawal & Ledger Foundation Tests', () => {
 
       const origUserFindById = User.findById;
       const origWalletFindOne = Wallet.findOne;
+      const origDepositFindOne = Deposit.findOne;
       User.findById = () => ({ select: () => Promise.resolve(mockUser) });
       Wallet.findOne = async () => ({ _id: new mongoose.Types.ObjectId(), user: mockUserId, balance: 100 });
+      Deposit.findOne = async () => null;
 
       try {
         const res = await fetch(`${baseUrl}/api/v1/wallet/deposit/intent`, {
@@ -209,7 +211,7 @@ describe('Wallet Deposit, Withdrawal & Ledger Foundation Tests', () => {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${userToken}`,
           },
-          body: JSON.stringify({ amount: 500, provider: 'razorpay' }),
+          body: JSON.stringify({ amount: 500, provider: 'razorpay', idempotencyKey: 'unconfigured_rzp_key_01' }),
         });
         assert.strictEqual(res.status, 503);
         const data = await res.json();
@@ -220,6 +222,7 @@ describe('Wallet Deposit, Withdrawal & Ledger Foundation Tests', () => {
         process.env.RAZORPAY_KEY_SECRET = origSecret;
         User.findById = origUserFindById;
         Wallet.findOne = origWalletFindOne;
+        Deposit.findOne = origDepositFindOne;
       }
     });
 
@@ -244,7 +247,7 @@ describe('Wallet Deposit, Withdrawal & Ledger Foundation Tests', () => {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${userToken}`,
           },
-          body: JSON.stringify({ amount: 1000, provider: 'mock' }),
+          body: JSON.stringify({ amount: 1000, provider: 'mock', idempotencyKey: 'dev_mock_deposit_key_01' }),
         });
         assert.strictEqual(res.status, 201);
         const data = await res.json();

@@ -102,7 +102,24 @@ export const decryptPayoutData = ({ encryptedData, iv, tag }) => {
   }
 };
 
+/**
+ * Report which key source would be used without exposing any secret bytes.
+ * Preserves legacy ENCRYPTION_KEY || JWT_SECRET fallback compatibility in production.
+ * @param {Object} [env=process.env]
+ * @returns {'ENCRYPTION_KEY'|'JWT_SECRET'|'INSECURE_DEFAULT'}
+ */
+export const getEffectiveEncryptionKeySource = (env = process.env) => {
+  if (env?.ENCRYPTION_KEY && String(env.ENCRYPTION_KEY).trim()) {
+    return 'ENCRYPTION_KEY';
+  }
+  if (env?.JWT_SECRET && String(env.JWT_SECRET).trim()) {
+    return 'JWT_SECRET';
+  }
+  return 'INSECURE_DEFAULT';
+};
+
 export default {
   encryptPayoutData,
   decryptPayoutData,
+  getEffectiveEncryptionKeySource,
 };

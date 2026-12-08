@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { planService, paymentService } from '../../services';
 import { Button } from '../../components/common';
 import { useAuth } from '../../context';
@@ -30,6 +30,22 @@ export function PurchaseConfirmationModal({
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState(null);
   const [activatedData, setActivatedData] = useState(null);
+  const planOrderAttemptRef = useRef({ key: null, planId: null });
+
+  const getOrCreatePlanOrderIdempotencyKey = (targetPlanId) => {
+    if (
+      planOrderAttemptRef.current.key &&
+      planOrderAttemptRef.current.planId === targetPlanId
+    ) {
+      return planOrderAttemptRef.current.key;
+    }
+    const nextKey =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `plan-ord-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    planOrderAttemptRef.current = { key: nextKey, planId: targetPlanId };
+    return nextKey;
+  };
 
   // Fetch gateway configuration on mount before user interacts with checkout options
   useEffect(() => {
@@ -107,9 +123,11 @@ export function PurchaseConfirmationModal({
     setError(null);
     setStatusMessage('Initiating secure gateway order...');
 
+    const idempotencyKey = getOrCreatePlanOrderIdempotencyKey(plan._id);
+
     try {
       // 1. Call backend order creation endpoint (server enforces MongoDB authoritative price)
-      const orderResponse = await paymentService.createPaymentOrder(plan._id);
+      const orderResponse = await paymentService.createPaymentOrder(plan._id, { idempotencyKey });
       if (!orderResponse.success || !orderResponse.data) {
         throw new Error(orderResponse.message || 'Failed to initialize payment order');
       }
@@ -162,6 +180,7 @@ export function PurchaseConfirmationModal({
             });
 
             if (verifyResponse.success) {
+              planOrderAttemptRef.current = { key: null, planId: null };
               setCheckoutState('success');
               setActivatedData(verifyResponse.data);
               // Refresh active subscriptions in parent component
@@ -184,6 +203,7 @@ export function PurchaseConfirmationModal({
         modal: {
           ondismiss: () => {
             if (checkoutState !== 'success' && checkoutState !== 'verifying') {
+              planOrderAttemptRef.current = { key: null, planId: null };
               setCheckoutState('idle');
               setStatusMessage('');
               setError('Payment was cancelled. You can retry checkout whenever ready.');
@@ -195,6 +215,7 @@ export function PurchaseConfirmationModal({
       const rzpInstance = new window.Razorpay(options);
 
       rzpInstance.on('payment.failed', (resp) => {
+        planOrderAttemptRef.current = { key: null, planId: null };
         setCheckoutState('error');
         const reason =
           resp.error?.description ||
@@ -205,6 +226,10 @@ export function PurchaseConfirmationModal({
 
       rzpInstance.open();
     } catch (err) {
+      const status = err.response?.status;
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        planOrderAttemptRef.current = { key: null, planId: null };
+      }
       setCheckoutState('error');
       const apiMsg =
         err.response?.data?.message ||
@@ -247,6 +272,10 @@ export function PurchaseConfirmationModal({
         setError(response.message || 'Purchase could not be processed');
       }
     } catch (err) {
+      const status = err.response?.status;
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        planOrderAttemptRef.current = { key: null, planId: null };
+      }
       setCheckoutState('error');
       const apiMsg =
         err.response?.data?.message ||

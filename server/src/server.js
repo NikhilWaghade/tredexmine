@@ -2,7 +2,7 @@
 import 'dotenv/config';
 
 import app from './app.js';
-import { connectDB } from './config/db.js';
+import { connectDB, verifyRequiredIntegrityIndexes } from './config/db.js';
 import { validateJwtConfig } from './utils/tokenService.js';
 import { validateProductionEnv, resolveDeploymentEnv } from './config/validateEnv.js';
 import {
@@ -33,6 +33,9 @@ const startServer = async () => {
 
     // 3. Connect to database
     await connectDB();
+
+    // 4. Verify required financial integrity indexes without crashing startup
+    await verifyRequiredIntegrityIndexes();
   } catch (error) {
     console.error(`[Server] Startup validation failed: ${error.message}`);
     process.exit(1);

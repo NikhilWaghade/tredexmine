@@ -32,8 +32,18 @@ export const loadRazorpayScript = () => {
  * @param {string} planId - MongoDB Plan ObjectId
  * @returns {Promise<Object>}
  */
-export const createPaymentOrder = async (planId) => {
-  const response = await api.post('/payments/create-order', { planId });
+export const createPaymentOrder = async (planId, options = {}) => {
+  const idempotencyKey =
+    options.idempotencyKey ||
+    (typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `plan-ord-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`);
+
+  const response = await api.post(
+    '/payments/create-order',
+    { planId, idempotencyKey },
+    { headers: { 'idempotency-key': idempotencyKey } }
+  );
   return response.data;
 };
 

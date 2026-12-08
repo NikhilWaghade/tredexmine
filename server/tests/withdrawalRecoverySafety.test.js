@@ -1031,7 +1031,13 @@ describe('MAT-17 — Withdrawal Recovery Safety & Financial Ledger Audit Tests (
         let jsonResponse = null;
         let nextCalled = false;
 
-        const req = { body };
+        const req = {
+          body: {
+            idempotencyKey: 'test_deposit_precision_key',
+            ...body,
+          },
+          headers: {},
+        };
         const res = {
           status: (code) => {
             statusCode = code;

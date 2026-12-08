@@ -105,8 +105,6 @@ ReconciliationRequestSchema.index(
   }
 );
 
-ReconciliationRequestSchema.index({ requestedBy: 1 });
-
 // Pre-save validation: reviewer must differ from requester
 ReconciliationRequestSchema.pre('save', async function () {
   if (

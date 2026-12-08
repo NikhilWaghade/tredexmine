@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import app from '../src/app.js';
 import { User } from '../src/models/User.js';
 import { Wallet } from '../src/models/Wallet.js';
+import { Deposit } from '../src/models/Deposit.js';
 import { Transaction } from '../src/models/Transaction.js';
 import { Payment } from '../src/models/Payment.js';
 import { Plan } from '../src/models/Plan.js';
@@ -31,6 +32,7 @@ describe('Development-Only Referral & Payment Simulation Tests (POST /api/v1/pay
   let origWalletFindOne;
   let origWalletFindOneAndUpdate;
   let origWalletCreate;
+  let origDepositFindOne;
   let origTransactionFindOne;
   let origTransactionCreate;
   let origReferralRewardCreate;
@@ -79,6 +81,7 @@ describe('Development-Only Referral & Payment Simulation Tests (POST /api/v1/pay
     origWalletFindOne = Wallet.findOne;
     origWalletFindOneAndUpdate = Wallet.findOneAndUpdate;
     origWalletCreate = Wallet.create;
+    origDepositFindOne = Deposit.findOne;
     origTransactionFindOne = Transaction.findOne;
     origTransactionCreate = Transaction.create;
     origReferralRewardCreate = ReferralReward.create;
@@ -101,6 +104,7 @@ describe('Development-Only Referral & Payment Simulation Tests (POST /api/v1/pay
     Wallet.findOne = origWalletFindOne;
     Wallet.findOneAndUpdate = origWalletFindOneAndUpdate;
     Wallet.create = origWalletCreate;
+    Deposit.findOne = origDepositFindOne;
     Transaction.findOne = origTransactionFindOne;
     Transaction.create = origTransactionCreate;
     ReferralReward.create = origReferralRewardCreate;
@@ -327,6 +331,8 @@ describe('Development-Only Referral & Payment Simulation Tests (POST /api/v1/pay
       wallets.set(String(item.user), created);
       return created;
     };
+
+    Deposit.findOne = async () => null;
 
     Transaction.findOne = async (query = {}) => {
       return transactions.find((t) => t.reference === query.reference) || null;

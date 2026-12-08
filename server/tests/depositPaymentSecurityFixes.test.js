@@ -111,24 +111,73 @@ describe('Deposit Payment Security, Idempotency, Uniqueness & Cancellation Tests
     origWebhookEventFindOneAndUpdate = WebhookEvent.findOneAndUpdate;
     origWebhookEventUpdateOne = WebhookEvent.updateOne;
 
+    const rzpOrders = new Map();
     const rzpInstance = getRazorpayInstance();
     if (rzpInstance?.orders) {
       origRzpOrdersCreate = rzpInstance.orders.create;
       origRzpOrdersAll = rzpInstance.orders.all;
-      rzpInstance.orders.create = async ({ amount }) => {
+      rzpInstance.orders.create = async ({ amount, currency = 'INR', notes = {} }) => {
         rzpOrderCounter += 1;
-        return {
+        const order = {
           id: `order_sec_${rzpOrderCounter}_${Date.now()}`,
           amount,
-          currency: 'INR',
+          currency,
+          notes,
           status: 'created',
         };
+        rzpOrders.set(order.id, order);
+        return order;
       };
       rzpInstance.orders.all = async () => ({
         entity: 'collection',
         count: 0,
         items: [],
       });
+      rzpInstance.orders.fetch = async (orderId) =>
+        rzpOrders.get(orderId) || { id: orderId, status: 'paid', currency: 'INR' };
+      rzpInstance.orders.fetchPayments = async (orderId) => {
+        const matchingDeposit = Array.from(deposits.values()).find((d) => d.orderId === orderId);
+        const ord = rzpOrders.get(orderId);
+        if (!matchingDeposit && !ord) {
+          return { entity: 'collection', count: 0, items: [] };
+        }
+        return {
+          entity: 'collection',
+          count: 1,
+          items: [
+            {
+              id: `pay_sec_${orderId}`,
+              order_id: orderId,
+              amount: ord?.amount ?? Math.round((matchingDeposit?.amount || 0) * 100),
+              currency: matchingDeposit?.currency || ord?.currency || 'INR',
+              notes: { userId: String(matchingDeposit?.user || userId) },
+              status: 'captured',
+              captured: true,
+              amount_refunded: 0,
+            },
+          ],
+        };
+      };
+    }
+    if (rzpInstance?.payments) {
+      rzpInstance.payments.fetch = async (paymentId) => {
+        const allDeps = Array.from(deposits.values());
+        const linkedDep =
+          allDeps.find((d) => d.paymentId === paymentId) ||
+          allDeps.find((d) => ['created', 'pending'].includes(d.status)) ||
+          allDeps[allDeps.length - 1];
+        const ord = linkedDep ? rzpOrders.get(linkedDep.orderId) : null;
+        return {
+          id: paymentId,
+          order_id: linkedDep?.orderId || Array.from(rzpOrders.keys()).pop() || '',
+          amount: ord?.amount ?? Math.round((linkedDep?.amount || 500) * 100),
+          currency: linkedDep?.currency || ord?.currency || 'INR',
+          notes: { userId: String(linkedDep?.user || userId) },
+          status: 'captured',
+          captured: true,
+          amount_refunded: 0,
+        };
+      };
     }
 
     await new Promise((resolve) => {

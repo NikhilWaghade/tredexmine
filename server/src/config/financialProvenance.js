@@ -117,7 +117,61 @@ export const classifyFinancialRecordProvenance = (record, { kind = 'deposit' } =
   return FINANCIAL_PROVENANCE.AMBIGUOUS;
 };
 
+/**
+ * Read-only diagnostic summary classifying historical financial records without
+ * mutating records or bulk-labeling ambiguous rows as live production.
+ *
+ * @param {Array<Object>} records
+ * @param {Object} [options]
+ * @param {'deposit'|'payment'|'withdrawal'|'transaction'} [options.kind='deposit']
+ * @returns {Object}
+ */
+export const summarizeLegacyProvenanceRecords = (records = [], { kind = 'deposit' } = {}) => {
+  const counts = {
+    [FINANCIAL_PROVENANCE.VERIFIED_LIVE]: 0,
+    [FINANCIAL_PROVENANCE.VERIFIED_SANDBOX]: 0,
+    [FINANCIAL_PROVENANCE.STAGING]: 0,
+    [FINANCIAL_PROVENANCE.MOCK]: 0,
+    [FINANCIAL_PROVENANCE.AMBIGUOUS]: 0,
+    [FINANCIAL_PROVENANCE.CONTRADICTORY]: 0,
+  };
+  const quarantineCandidates = [];
+
+  for (const record of Array.isArray(records) ? records : []) {
+    const provenance = classifyFinancialRecordProvenance(record, { kind });
+    counts[provenance] = (counts[provenance] || 0) + 1;
+
+    const missingPaymentIdOnCompletedRazorpay =
+      kind === 'deposit' &&
+      String(record?.provider || '').toLowerCase() === 'razorpay' &&
+      ['completed', 'COMPLETED'].includes(record?.status) &&
+      !String(record?.paymentId || '').trim();
+
+    if (
+      provenance === FINANCIAL_PROVENANCE.AMBIGUOUS ||
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+      missingPaymentIdOnCompletedRazorpay
+    ) {
+      quarantineCandidates.push({
+        id: record?._id ? String(record._id) : null,
+        reference: record?.depositReference || record?.orderId || record?.withdrawalReference || null,
+        status: record?.status || null,
+        provenance,
+        missingPaymentIdOnCompletedRazorpay,
+      });
+    }
+  }
+
+  return {
+    kind,
+    total: Array.isArray(records) ? records.length : 0,
+    counts,
+    quarantineCandidates,
+  };
+};
+
 export default {
   FINANCIAL_PROVENANCE,
   classifyFinancialRecordProvenance,
+  summarizeLegacyProvenanceRecords,
 };

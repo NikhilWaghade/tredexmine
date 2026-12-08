@@ -6,6 +6,7 @@ import { Transaction } from '../models/Transaction.js';
 import { getWalletByUserId } from './walletService.js';
 import { calculateDailyEarning } from '../utils/planCalculations.js';
 import { resolveDeploymentEnv, isFinancialOperationsEnabled } from '../config/validateEnv.js';
+import { isIntegrityIndexesReady } from '../config/db.js';
 
 /**
  * Get all active plans sorted by sortOrder and createdAt
@@ -133,7 +134,15 @@ export const purchasePlan = async (userId, planId, options = {}) => {
     };
   }
 
-  // 5b. Fail-closed global financial operations gate for NEW plan purchases
+  // 5b. Fail-closed global financial operations & DB integrity index gate for NEW plan purchases
+  if (!isIntegrityIndexesReady()) {
+    const error = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw error;
+  }
   if (!isFinancialOperationsEnabled()) {
     const error = new Error(
       'Financial operations are currently paused pending operational activation.'
