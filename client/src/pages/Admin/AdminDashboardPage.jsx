@@ -50,27 +50,6 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
   const [localTab, setLocalTab] = useState(initialTab);
   const activeTab = queryTab || localTab;
 
-  const handleTabChange = (tabId) => {
-    setLocalTab(tabId);
-    setSearchParams({ tab: tabId });
-  };
-
-  const navigateToTab = (tabId, options = {}) => {
-    if (tabId === 'investments' && options.status) {
-      setInvestmentsStatus(options.status);
-      setInvestmentsPage(1);
-    }
-    if (tabId === 'payments' && options.status) {
-      setPaymentsStatus(options.status);
-      setPaymentsPage(1);
-    }
-    if (tabId === 'deposits' && options.status) {
-      setDepositsStatus(options.status);
-      setDepositsPage(1);
-    }
-    handleTabChange(tabId);
-  };
-
   // State for Overview tab
   const [overviewMetrics, setOverviewMetrics] = useState(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
@@ -137,6 +116,27 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
 
   // Feedback notifications
   const [feedback, setFeedback] = useState(null);
+
+  const handleTabChange = (tabId) => {
+    setLocalTab(tabId);
+    setSearchParams({ tab: tabId });
+  };
+
+  const navigateToTab = (tabId, options = {}) => {
+    if (tabId === 'investments' && options.status) {
+      setInvestmentsStatus(options.status);
+      setInvestmentsPage(1);
+    }
+    if (tabId === 'payments' && options.status) {
+      setPaymentsStatus(options.status);
+      setPaymentsPage(1);
+    }
+    if (tabId === 'deposits' && options.status) {
+      setDepositsStatus(options.status);
+      setDepositsPage(1);
+    }
+    handleTabChange(tabId);
+  };
 
   // 1. Fetch Overview
   const fetchOverview = useCallback(async () => {
