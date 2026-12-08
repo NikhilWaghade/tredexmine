@@ -52,8 +52,6 @@ const depositSchema = new mongoose.Schema(
     utr: {
       type: String,
       trim: true,
-      sparse: true,
-      index: true,
     },
     payerName: {
       type: String,
@@ -161,6 +159,18 @@ const depositSchema = new mongoose.Schema(
     isTest: {
       type: Boolean,
       default: true,
+    },
+    gatewayMode: {
+      type: String,
+      enum: {
+        values: ['live', 'test', 'mock', 'manual'],
+        message: 'gatewayMode must be live, test, mock, or manual',
+      },
+      trim: true,
+    },
+    environment: {
+      type: String,
+      trim: true,
     },
   },
   {

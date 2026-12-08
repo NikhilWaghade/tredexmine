@@ -47,6 +47,45 @@ export const isRazorpayConfigured = () => {
 };
 
 /**
+ * Classify the active Razorpay Key ID mode without exposing key material.
+ * @param {Object} [env=process.env]
+ * @returns {'test'|'live'|'unknown'|'unconfigured'}
+ */
+export const getRazorpayKeyMode = (env = process.env) => {
+  const rawId = env?.RAZORPAY_KEY_ID;
+  if (!rawId || typeof rawId !== 'string') return 'unconfigured';
+  const trimmedId = rawId.trim();
+  if (!trimmedId) return 'unconfigured';
+
+  const lowerId = trimmedId.toLowerCase();
+  if (
+    lowerId === 'undefined' ||
+    lowerId === 'null' ||
+    lowerId.includes('placeholder') ||
+    lowerId.includes('your_') ||
+    lowerId.includes('dummy') ||
+    lowerId.includes('change_me')
+  ) {
+    return 'unknown';
+  }
+
+  if (trimmedId.startsWith('rzp_test_') && trimmedId.length > 'rzp_test_'.length) {
+    return 'test';
+  }
+  if (trimmedId.startsWith('rzp_live_') && trimmedId.length > 'rzp_live_'.length) {
+    return 'live';
+  }
+  return 'unknown';
+};
+
+/**
+ * Returns true when configured Razorpay Key ID is a genuine test-mode key (rzp_test_*).
+ * @param {Object} [env=process.env]
+ * @returns {boolean}
+ */
+export const isRazorpayTestMode = (env = process.env) => getRazorpayKeyMode(env) === 'test';
+
+/**
  * Retrieve or initialize the singleton Razorpay API client
  * @returns {Razorpay|null}
  */
@@ -163,6 +202,8 @@ export default {
   getRazorpayInstance,
   setRazorpayInstance,
   isRazorpayConfigured,
+  getRazorpayKeyMode,
+  isRazorpayTestMode,
   verifyPaymentSignature,
   verifyWebhookSignature,
 };

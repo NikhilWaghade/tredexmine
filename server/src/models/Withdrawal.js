@@ -164,6 +164,10 @@ const withdrawalSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    environment: {
+      type: String,
+      trim: true,
+    },
   },
   {
     timestamps: true,

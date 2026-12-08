@@ -7,11 +7,18 @@
  * 3. Rejects requests when both Origin and Referer headers are missing.
  */
 
+import { resolveDeploymentEnv } from '../config/validateEnv.js';
+
 const getAllowedOrigins = () => {
-  const allowed = new Set([
-    'https://minetrades.in',
-    'https://www.minetrades.in',
-  ]);
+  const { isStaging } = resolveDeploymentEnv(process.env);
+  const allowed = new Set(
+    isStaging
+      ? []
+      : [
+          'https://minetrades.in',
+          'https://www.minetrades.in',
+        ]
+  );
 
   if (process.env.STAGING_CLIENT_URL) {
     try {
@@ -29,17 +36,19 @@ const getAllowedOrigins = () => {
     }
   }
 
-  // Standard development and local container origins
-  allowed.add('http://localhost:5173');
-  allowed.add('http://127.0.0.1:5173');
-  allowed.add('http://localhost:8080');
-  allowed.add('http://127.0.0.1:8080');
-  allowed.add('http://localhost:5000');
-  allowed.add('http://127.0.0.1:5000');
+  if (!isStaging) {
+    // Standard development and local container origins
+    allowed.add('http://localhost:5173');
+    allowed.add('http://127.0.0.1:5173');
+    allowed.add('http://localhost:8080');
+    allowed.add('http://127.0.0.1:8080');
+    allowed.add('http://localhost:5000');
+    allowed.add('http://127.0.0.1:5000');
 
-  if (process.env.PORT) {
-    allowed.add(`http://localhost:${process.env.PORT}`);
-    allowed.add(`http://127.0.0.1:${process.env.PORT}`);
+    if (process.env.PORT) {
+      allowed.add(`http://localhost:${process.env.PORT}`);
+      allowed.add(`http://127.0.0.1:${process.env.PORT}`);
+    }
   }
 
   return allowed;

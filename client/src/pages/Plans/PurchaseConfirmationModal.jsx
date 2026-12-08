@@ -14,6 +14,8 @@ export function PurchaseConfirmationModal({
   // Payment gateway configuration state (Razorpay/UPI availability)
   const [gatewayConfig, setGatewayConfig] = useState({
     isConfigured: false,
+    financialOperationsEnabled: true,
+    unavailableMessage: '',
     keyId: '',
     currency: 'INR',
     isSandbox: false,
@@ -39,9 +41,12 @@ export function PurchaseConfirmationModal({
 
         const config = response?.data || response || {};
         const configured = Boolean(config.isConfigured);
+        const financialOpsEnabled = config.financialOperationsEnabled !== false;
 
         setGatewayConfig({
           isConfigured: configured,
+          financialOperationsEnabled: financialOpsEnabled,
+          unavailableMessage: config.unavailableMessage || '',
           keyId: config.keyId || '',
           currency: config.currency || 'INR',
           isSandbox: Boolean(config.isSandbox),
@@ -58,6 +63,8 @@ export function PurchaseConfirmationModal({
         if (isMounted) {
           setGatewayConfig({
             isConfigured: false,
+            financialOperationsEnabled: true,
+            unavailableMessage: '',
             keyId: '',
             currency: 'INR',
             isSandbox: false,
@@ -210,6 +217,14 @@ export function PurchaseConfirmationModal({
 
   // --- Existing Internal Wallet Balance Purchase Flow ---
   const handleWalletPurchase = async () => {
+    if (gatewayConfig.financialOperationsEnabled === false) {
+      setError(
+        gatewayConfig.unavailableMessage ||
+          'Financial operations are currently paused pending operational activation.'
+      );
+      return;
+    }
+
     setCheckoutState('verifying');
     setError(null);
     setStatusMessage('Deducting wallet balance & deploying node...');
@@ -369,7 +384,7 @@ export function PurchaseConfirmationModal({
               </div>
             </div>
 
-            {/* Payment Gateway Pending Configuration Alert Banner */}
+            {/* Financial Operations Paused or Payment Gateway Pending Configuration Alert Banner */}
             {!gatewayConfig.isConfigured && !isConfigLoading && (
               <div
                 id="gateway-pending-alert"
@@ -379,9 +394,16 @@ export function PurchaseConfirmationModal({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                 </svg>
                 <div className="flex-1">
-                  <span className="font-semibold block mb-0.5">Payment Gateway Pending Configuration</span>
+                  <span className="font-semibold block mb-0.5">
+                    {gatewayConfig.financialOperationsEnabled === false
+                      ? 'Financial Operations Paused'
+                      : 'Payment Gateway Pending Configuration'}
+                  </span>
                   <span className="text-amber-300/80 leading-relaxed">
-                    Online UPI checkout is temporarily disabled. Please use your internal wallet balance to activate this plan.
+                    {gatewayConfig.financialOperationsEnabled === false
+                      ? gatewayConfig.unavailableMessage ||
+                        'Plan purchases and online payments are currently paused pending operational activation.'
+                      : 'Online UPI checkout is temporarily disabled. Please use your internal wallet balance to activate this plan.'}
                   </span>
                 </div>
               </div>
@@ -429,10 +451,14 @@ export function PurchaseConfirmationModal({
                 <button
                   type="button"
                   id="checkout-method-wallet"
-                  onClick={() => setPaymentMethod('wallet')}
-                  disabled={isProcessing}
+                  onClick={() =>
+                    gatewayConfig.financialOperationsEnabled !== false && setPaymentMethod('wallet')
+                  }
+                  disabled={isProcessing || gatewayConfig.financialOperationsEnabled === false}
                   className={`p-3 rounded-xl border text-left transition-all ${
-                    paymentMethod === 'wallet'
+                    gatewayConfig.financialOperationsEnabled === false
+                      ? 'opacity-40 cursor-not-allowed bg-white/[0.01] border-white/5'
+                      : paymentMethod === 'wallet'
                       ? 'bg-purple-950/40 border-[#7A56D6] shadow-sm shadow-[#7A56D6]/30'
                       : 'bg-white/[0.02] border-white/10 hover:border-white/20'
                   }`}
@@ -557,7 +583,11 @@ export function PurchaseConfirmationModal({
                   onClick={handleWalletPurchase}
                   variant="primary"
                   size="md"
-                  disabled={!isSufficientWalletBalance || isProcessing}
+                  disabled={
+                    !isSufficientWalletBalance ||
+                    isProcessing ||
+                    gatewayConfig.financialOperationsEnabled === false
+                  }
                   className="w-full sm:w-auto"
                 >
                   {isProcessing ? (
@@ -568,6 +598,8 @@ export function PurchaseConfirmationModal({
                       </svg>
                       Deploying...
                     </span>
+                  ) : gatewayConfig.financialOperationsEnabled === false ? (
+                    'Financial Operations Paused'
                   ) : (
                     `Pay from Wallet (${formattedInrPrice})`
                   )}

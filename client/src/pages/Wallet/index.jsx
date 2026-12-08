@@ -87,6 +87,9 @@ export function WalletPage() {
   // Gateway config state
   const [gatewayConfig, setGatewayConfig] = useState({
     isConfigured: false,
+    financialOperationsEnabled: true,
+    unavailableReason: null,
+    unavailableMessage: null,
     keyId: '',
     isSandbox: false,
   });
@@ -94,6 +97,8 @@ export function WalletPage() {
   // Bank transfer configuration & feature flag state
   const [bankTransferConfig, setBankTransferConfig] = useState({
     enabled: false,
+    manualWithdrawalEnabled: true,
+    financialOperationsEnabled: true,
     testMode: false,
     bankDetails: null,
     unavailableReason: null,
@@ -244,6 +249,9 @@ export function WalletPage() {
             : resolvedKeyId.startsWith('rzp_test_');
         setGatewayConfig({
           isConfigured: Boolean(cfg.isConfigured),
+          financialOperationsEnabled: cfg.financialOperationsEnabled !== false,
+          unavailableReason: cfg.unavailableReason || null,
+          unavailableMessage: cfg.unavailableMessage || null,
           keyId: resolvedKeyId,
           isSandbox: resolvedIsSandbox,
         });
@@ -257,6 +265,8 @@ export function WalletPage() {
         setBankConfigError(null);
         setBankTransferConfig({
           enabled: resolvedEnabled,
+          manualWithdrawalEnabled: bData.manualWithdrawalEnabled !== false,
+          financialOperationsEnabled: bData.financialOperationsEnabled !== false,
           testMode: resolvedTestMode,
           bankDetails: resolvedBankDetails,
           unavailableReason: bData.unavailableReason || null,
@@ -977,13 +987,14 @@ export function WalletPage() {
 
         {/* TAB 1: OVERVIEW */}
         {activeTab === 'overview' && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-            <div className="lg:col-span-2 space-y-6">
+          <div className="space-y-6">
               {/* Quick Actions Card */}
               <Card className="p-6">
                 <h3 className="text-lg font-bold text-white mb-2">Wallet Action Center</h3>
                 <p className="text-sm text-gray-400 mb-6">
-                  Add testing funds to your balance or reserve available funds for withdrawal.
+                  {isDevSimulationAvailable
+                    ? 'Add testing funds to your balance or reserve available funds for withdrawal.'
+                    : 'Manage wallet deposits or reserve available funds for withdrawal.'}
                 </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1003,7 +1014,9 @@ export function WalletPage() {
                     </div>
                     <h4 className="font-bold text-white text-base">Deposit Funds</h4>
                     <p className="text-xs text-gray-400 mt-1">
-                      Add simulated development funds or initiate a gateway checkout order.
+                      {isDevSimulationAvailable
+                        ? 'Add simulated development funds or initiate a gateway checkout order.'
+                        : 'Initiate an online payment or manual bank transfer deposit.'}
                     </p>
                   </div>
 
@@ -1074,36 +1087,6 @@ export function WalletPage() {
                   </div>
                 )}
               </Card>
-            </div>
-
-            {/* Right Safety & Policy Sidebar */}
-            <div className="space-y-6">
-              <Card className="p-6 bg-gradient-to-b from-purple-950/20 to-black/60 border-purple-900/40">
-                <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase tracking-wider mb-3">
-                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                  </svg>
-                  <span>Development Milestone</span>
-                </div>
-                <p className="text-xs text-gray-300 leading-relaxed mb-4">
-                  This environment is configured exclusively for <strong>development and integration testing</strong>.
-                </p>
-                <ul className="text-xs text-gray-400 space-y-2">
-                  <li className="flex items-start gap-2">
-                    <span className="text-emerald-400">✓</span>
-                    <span>Multi-document balance reservation and race-condition prevention enabled.</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <span className="text-emerald-400">✓</span>
-                    <span>Live money collection & automated profit payments permanently disabled.</span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    <span className="text-emerald-400">✓</span>
-                    <span>All test credits and withdrawals clearly labelled in audit ledger.</span>
-                  </li>
-                </ul>
-              </Card>
-            </div>
           </div>
         )}
 
@@ -1425,16 +1408,27 @@ export function WalletPage() {
                   </div>
                 )}
 
-                {/* In Production: Show Payment Gateway status banner when unconfigured */}
+                {/* In Production: Show Payment Gateway or Financial Operations Pause banner */}
                 {!isDevSimulationAvailable && !gatewayConfig.isConfigured && (
                   <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-600/50 text-amber-300 text-xs mb-6 flex items-center gap-3">
                     <span className="text-xl">⚠</span>
                     <div>
-                      <span className="font-bold text-white">Payment Gateway Offline: </span>
-                      Online deposit gateway is currently undergoing scheduled configuration.{' '}
-                      {bankTransferConfig.enabled && bankTransferConfig.bankDetails
-                        ? 'Please contact support or use Bank Transfer.'
-                        : 'Please contact support for assistance.'}
+                      <span className="font-bold text-white">
+                        {gatewayConfig.financialOperationsEnabled === false
+                          ? 'Financial Operations Paused: '
+                          : 'Payment Gateway Offline: '}
+                      </span>
+                      {gatewayConfig.financialOperationsEnabled === false
+                        ? gatewayConfig.unavailableMessage ||
+                          'Financial operations are currently paused pending operational activation.'
+                        : (
+                          <>
+                            Online deposit gateway is currently undergoing scheduled configuration.{' '}
+                            {bankTransferConfig.enabled && bankTransferConfig.bankDetails
+                              ? 'Please contact support or use Bank Transfer.'
+                              : 'Please contact support for assistance.'}
+                          </>
+                        )}
                     </div>
                   </div>
                 )}
@@ -1585,7 +1579,11 @@ export function WalletPage() {
                     type="submit"
                     variant="primary"
                     size="lg"
-                    disabled={depositSubmitting || (!isDevSimulationAvailable && !gatewayConfig.isConfigured)}
+                    disabled={
+                      depositSubmitting ||
+                      gatewayConfig.financialOperationsEnabled === false ||
+                      (!isDevSimulationAvailable && !gatewayConfig.isConfigured)
+                    }
                     className="w-full text-base font-bold shadow-lg shadow-[#7A56D6]/30"
                   >
                     {depositSubmitting ? (
@@ -1620,9 +1618,33 @@ export function WalletPage() {
                 Funds are reserved from your available balance immediately upon request acceptance.
               </p>
 
+              {(gatewayConfig.financialOperationsEnabled === false ||
+                bankTransferConfig.financialOperationsEnabled === false ||
+                !bankTransferConfig.manualWithdrawalEnabled) && (
+                <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-600/50 text-amber-300 text-xs mb-6 flex items-center gap-3">
+                  <span className="text-xl">⚠</span>
+                  <div>
+                    <span className="font-bold text-white">Withdrawals Unavailable: </span>
+                    {gatewayConfig.financialOperationsEnabled === false ||
+                    bankTransferConfig.financialOperationsEnabled === false
+                      ? gatewayConfig.unavailableMessage ||
+                        bankTransferConfig.unavailableMessage ||
+                        'Financial operations are currently paused pending operational activation.'
+                      : 'New withdrawal requests are currently disabled by platform configuration. Any existing pending withdrawals can still be cancelled from your history tab.'}
+                  </div>
+                </div>
+              )}
+
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  if (
+                    gatewayConfig.financialOperationsEnabled === false ||
+                    bankTransferConfig.financialOperationsEnabled === false ||
+                    !bankTransferConfig.manualWithdrawalEnabled
+                  ) {
+                    return;
+                  }
                   if (validateWithdrawForm()) {
                     setConfirmWithdrawModal(true);
                   }
@@ -1894,10 +1916,22 @@ export function WalletPage() {
                   type="submit"
                   variant="primary"
                   size="lg"
-                  disabled={withdrawSubmitting || balance < 100 || Number(withdrawAmount) > balance}
+                  disabled={
+                    withdrawSubmitting ||
+                    balance < 100 ||
+                    Number(withdrawAmount) > balance ||
+                    gatewayConfig.financialOperationsEnabled === false ||
+                    bankTransferConfig.financialOperationsEnabled === false ||
+                    !bankTransferConfig.manualWithdrawalEnabled
+                  }
                   className="w-full text-base font-bold shadow-lg shadow-[#7A56D6]/30"
                 >
-                  Review & Submit Withdrawal
+                  {gatewayConfig.financialOperationsEnabled === false ||
+                  bankTransferConfig.financialOperationsEnabled === false
+                    ? 'Withdrawals Paused'
+                    : !bankTransferConfig.manualWithdrawalEnabled
+                      ? 'Withdrawals Disabled'
+                      : 'Review & Submit Withdrawal'}
                 </Button>
               </form>
             </Card>

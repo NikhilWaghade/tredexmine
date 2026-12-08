@@ -483,39 +483,46 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
 
   describe('5. Valid Bank Configuration (Development & Production)', () => {
     it('exposes formatted corporate bank details when flags and BUSINESS_* vars are valid in production', async () => {
+      const prevFinOps = process.env.FINANCIAL_OPERATIONS_ENABLED;
       process.env.NODE_ENV = 'production';
+      process.env.FINANCIAL_OPERATIONS_ENABLED = 'true';
       process.env.BANK_TRANSFER_TEST_MODE = 'true'; // Must still force isTestMode=false in prod
       process.env.BANK_TRANSFER_ENABLED = 'true';
       process.env.BANK_DEPOSIT_ENABLED = 'true';
       setValidBankEnv();
 
-      const res = await fetch(`${baseUrl}/api/v1/wallet/bank-transfer/config`, {
-        headers: { Authorization: `Bearer ${userToken}` },
-      });
-      assert.strictEqual(res.status, 200);
-      const data = await res.json();
+      try {
+        const res = await fetch(`${baseUrl}/api/v1/wallet/bank-transfer/config`, {
+          headers: { Authorization: `Bearer ${userToken}` },
+        });
+        assert.strictEqual(res.status, 200);
+        const data = await res.json();
 
-      assert.strictEqual(data.config.isProd, true);
-      assert.strictEqual(data.config.isTestMode, false);
-      assert.strictEqual(data.config.hasValidBankConfiguration, true);
-      assert.strictEqual(data.config.bankDepositEnabled, true);
-      assert.strictEqual(data.config.unavailableReason, null);
-      assert.deepStrictEqual(
-        {
-          accountHolderName: data.config.businessBankDetails.accountHolderName,
-          bankName: data.config.businessBankDetails.bankName,
-          accountNumber: data.config.businessBankDetails.accountNumber,
-          ifscCode: data.config.businessBankDetails.ifscCode,
-          upiId: data.config.businessBankDetails.upiId,
-        },
-        {
-          accountHolderName: 'Minetrades Corp Pvt Ltd',
-          bankName: 'HDFC Bank',
-          accountNumber: '50200012345678',
-          ifscCode: 'HDFC0001234',
-          upiId: 'minetrades@hdfcbank',
-        }
-      );
+        assert.strictEqual(data.config.isProd, true);
+        assert.strictEqual(data.config.isTestMode, false);
+        assert.strictEqual(data.config.hasValidBankConfiguration, true);
+        assert.strictEqual(data.config.bankDepositEnabled, true);
+        assert.strictEqual(data.config.unavailableReason, null);
+        assert.deepStrictEqual(
+          {
+            accountHolderName: data.config.businessBankDetails.accountHolderName,
+            bankName: data.config.businessBankDetails.bankName,
+            accountNumber: data.config.businessBankDetails.accountNumber,
+            ifscCode: data.config.businessBankDetails.ifscCode,
+            upiId: data.config.businessBankDetails.upiId,
+          },
+          {
+            accountHolderName: 'Minetrades Corp Pvt Ltd',
+            bankName: 'HDFC Bank',
+            accountNumber: '50200012345678',
+            ifscCode: 'HDFC0001234',
+            upiId: 'minetrades@hdfcbank',
+          }
+        );
+      } finally {
+        if (prevFinOps === undefined) delete process.env.FINANCIAL_OPERATIONS_ENABLED;
+        else process.env.FINANCIAL_OPERATIONS_ENABLED = prevFinOps;
+      }
     });
 
     it('keeps bank transfer disabled in production unless explicit true flags are configured', () => {
@@ -641,64 +648,77 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
 
   describe('7. Razorpay Deposit Regression (Non-Prod & Production)', () => {
     it('creates Razorpay deposit intent and verifies HMAC signature to credit wallet', async () => {
+      const prevKeyId = process.env.RAZORPAY_KEY_ID;
+      const prevFinOps = process.env.FINANCIAL_OPERATIONS_ENABLED;
       process.env.NODE_ENV = 'production';
+      process.env.FINANCIAL_OPERATIONS_ENABLED = 'true';
+      process.env.RAZORPAY_KEY_ID = 'rzp_live_regression_key_12345';
       const walletBefore = wallets.get(String(userId)).balance;
 
-      const intentRes = await fetch(`${baseUrl}/api/v1/wallet/deposit/intent`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          amount: 750,
-          provider: 'razorpay',
-          idempotencyKey: 'rzp_reg_001',
-        }),
-      });
+      try {
+        const intentRes = await fetch(`${baseUrl}/api/v1/wallet/deposit/intent`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${userToken}`,
+          },
+          body: JSON.stringify({
+            amount: 750,
+            provider: 'razorpay',
+            idempotencyKey: 'rzp_reg_001',
+          }),
+        });
 
-      assert.strictEqual(intentRes.status, 201);
-      const intentData = await intentRes.json();
-      assert.strictEqual(intentData.success, true);
-      assert.strictEqual(intentData.data.provider, 'razorpay');
-      assert.ok(intentData.data.orderId);
-      assert.strictEqual(intentData.data.mockSignature, undefined);
+        assert.strictEqual(intentRes.status, 201);
+        const intentData = await intentRes.json();
+        assert.strictEqual(intentData.success, true);
+        assert.strictEqual(intentData.data.provider, 'razorpay');
+        assert.ok(intentData.data.orderId);
+        assert.strictEqual(intentData.data.mockSignature, undefined);
 
-      const paymentId = 'pay_rzp_regression_001';
-      const signature = crypto
-        .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-        .update(`${intentData.data.orderId}|${paymentId}`)
-        .digest('hex');
+        const paymentId = 'pay_rzp_regression_001';
+        const signature = crypto
+          .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+          .update(`${intentData.data.orderId}|${paymentId}`)
+          .digest('hex');
 
-      const verifyRes = await fetch(`${baseUrl}/api/v1/wallet/deposit/verify`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${userToken}`,
-        },
-        body: JSON.stringify({
-          depositReference: intentData.data.depositReference,
-          orderId: intentData.data.orderId,
-          paymentId,
-          signature,
-        }),
-      });
+        const verifyRes = await fetch(`${baseUrl}/api/v1/wallet/deposit/verify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${userToken}`,
+          },
+          body: JSON.stringify({
+            depositReference: intentData.data.depositReference,
+            orderId: intentData.data.orderId,
+            paymentId,
+            signature,
+          }),
+        });
 
-      assert.strictEqual(verifyRes.status, 200);
-      const verifyData = await verifyRes.json();
-      assert.strictEqual(verifyData.success, true);
-      assert.strictEqual(wallets.get(String(userId)).balance, walletBefore + 750);
+        assert.strictEqual(verifyRes.status, 200);
+        const verifyData = await verifyRes.json();
+        assert.strictEqual(verifyData.success, true);
+        assert.strictEqual(wallets.get(String(userId)).balance, walletBefore + 750);
+      } finally {
+        process.env.RAZORPAY_KEY_ID = prevKeyId;
+        if (prevFinOps === undefined) delete process.env.FINANCIAL_OPERATIONS_ENABLED;
+        else process.env.FINANCIAL_OPERATIONS_ENABLED = prevFinOps;
+      }
     });
   });
 
   describe('8 & 9. UTR Duplicate Prevention & Admin Approval Wallet Credit', () => {
     it('prevents duplicate UTR submissions and credits wallet only upon admin approval', async () => {
+      const prevFinOps = process.env.FINANCIAL_OPERATIONS_ENABLED;
       process.env.NODE_ENV = 'production';
+      process.env.FINANCIAL_OPERATIONS_ENABLED = 'true';
       process.env.BANK_TRANSFER_ENABLED = 'true';
       process.env.BANK_DEPOSIT_ENABLED = 'true';
       setValidBankEnv();
 
-      const walletBefore = wallets.get(String(userId)).balance;
+      try {
+        const walletBefore = wallets.get(String(userId)).balance;
 
       // 1. User submits manual bank transfer with UTR
       const submitRes = await fetch(`${baseUrl}/api/v1/wallet/deposit/bank-transfer`, {
@@ -759,6 +779,10 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
       const approveData = await approveRes.json();
       assert.strictEqual(approveData.success, true);
       assert.strictEqual(wallets.get(String(userId)).balance, walletBefore + 1200);
+      } finally {
+        if (prevFinOps === undefined) delete process.env.FINANCIAL_OPERATIONS_ENABLED;
+        else process.env.FINANCIAL_OPERATIONS_ENABLED = prevFinOps;
+      }
     });
   });
 });

@@ -4,7 +4,7 @@ import 'dotenv/config';
 import app from './app.js';
 import { connectDB } from './config/db.js';
 import { validateJwtConfig } from './utils/tokenService.js';
-import { validateProductionEnv } from './config/validateEnv.js';
+import { validateProductionEnv, resolveDeploymentEnv } from './config/validateEnv.js';
 import {
   startWebhookReconciliationScheduler,
   stopWebhookReconciliationScheduler,
@@ -43,7 +43,10 @@ const startServer = async () => {
   startDailyEarningsScheduler();
 
   const server = app.listen(PORT, () => {
-    console.log(`[Server] Minetrades backend running on port ${PORT} in ${process.env.NODE_ENV || 'development'} mode`);
+    const { nodeEnv, appEnv } = resolveDeploymentEnv(process.env);
+    console.log(
+      `[Server] Minetrades backend running on port ${PORT} in NODE_ENV=${nodeEnv} (APP_ENV=${appEnv}) mode`
+    );
     console.log(`[Health] Health check endpoint available at http://localhost:${PORT}/api/v1/health`);
   });
 

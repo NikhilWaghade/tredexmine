@@ -1,18 +1,49 @@
 import crypto from 'node:crypto';
+import { resolveDeploymentEnv } from '../config/validateEnv.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12; // Standard 96-bit IV for AES-GCM
 const TAG_LENGTH = 16; // Standard 128-bit auth tag
+const INSECURE_DEFAULT_KEY = 'minetrades_default_secure_vault_key_2026';
 
 /**
- * Derive a 32-byte encryption key from environment secret
- * Defaults to JWT_SECRET or fallback key if ENCRYPTION_KEY is not explicitly set
+ * Derive a 32-byte encryption key from environment secret.
+ * In staging, strictly requires a dedicated, non-default ENCRYPTION_KEY (>= 32 chars, distinct from JWT secrets).
+ * In production, preserves existing ENCRYPTION_KEY || JWT_SECRET derivation for backward decryption compatibility.
  */
 const getEncryptionKey = () => {
+  const { isStaging } = resolveDeploymentEnv(process.env);
+  if (isStaging) {
+    const encKey = String(process.env.ENCRYPTION_KEY || '').trim();
+    const jwtSecret = String(process.env.JWT_SECRET || '').trim();
+    const jwtRefreshSecret = String(process.env.JWT_REFRESH_SECRET || '').trim();
+    const lower = encKey.toLowerCase();
+
+    if (
+      !encKey ||
+      encKey.length < 32 ||
+      encKey === INSECURE_DEFAULT_KEY ||
+      lower.includes('placeholder') ||
+      lower.includes('change_me') ||
+      lower.includes('your_') ||
+      lower.includes('dummy') ||
+      (jwtSecret && encKey === jwtSecret) ||
+      (jwtRefreshSecret && encKey === jwtRefreshSecret)
+    ) {
+      const err = new Error(
+        '[SECURITY ERROR] Staging payout encryption requires a dedicated ENCRYPTION_KEY (minimum 32 chars, distinct from JWT secrets).'
+      );
+      err.code = 'ERR_STAGING_ENCRYPTION_KEY_INVALID';
+      throw err;
+    }
+
+    return crypto.createHash('sha256').update(encKey).digest();
+  }
+
   const secret =
     process.env.ENCRYPTION_KEY ||
     process.env.JWT_SECRET ||
-    'minetrades_default_secure_vault_key_2026';
+    INSECURE_DEFAULT_KEY;
   return crypto.createHash('sha256').update(secret).digest();
 };
 

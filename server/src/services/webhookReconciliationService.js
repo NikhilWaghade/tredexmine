@@ -5,10 +5,23 @@ import { Payment } from '../models/Payment.js';
 import { Transaction } from '../models/Transaction.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { User } from '../models/User.js';
-import { processDepositCredit, reconcileDepositRecord } from './walletService.js';
-import { activatePlanForPayment } from './paymentService.js';
+import {
+  processDepositCredit,
+  reconcileDepositRecord,
+  isTestDepositRecord,
+} from './walletService.js';
+import { activatePlanForPayment, isTestPaymentRecord } from './paymentService.js';
 import { isTransactionSupported } from './planService.js';
 import { dispatchQuarantineAlert } from '../utils/financialAlertService.js';
+import {
+  resolveDeploymentEnv,
+  isSchedulerEnabled,
+} from '../config/validateEnv.js';
+import {
+  classifyFinancialRecordProvenance,
+  FINANCIAL_PROVENANCE,
+} from '../config/financialProvenance.js';
+import { isRazorpayTestMode } from '../config/razorpay.js';
 
 export const DUAL_REVIEW_THRESHOLD = 10000; // INR 10,000 threshold for mandatory second-admin approval
 
@@ -152,10 +165,39 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           return { status: 'quarantined', reason: 'deposit_ledger_quarantined' };
         }
 
+        const {
+          nodeEnv: recNodeEnv,
+          isProduction: recIsProd,
+          isStaging: recIsStaging,
+          razorpayTestModeAllowed: recTestAllowed,
+        } = resolveDeploymentEnv(process.env);
+        const depositProvenance = classifyFinancialRecordProvenance(deposit, { kind: 'deposit' });
+        const isDepositProvenanceUncertain =
+          recNodeEnv === 'production' &&
+          (depositProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS ||
+            depositProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY);
+        const isDepositTestOrMock = isTestDepositRecord(deposit);
+        const isLiveInStaging =
+          recIsStaging &&
+          (depositProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+            deposit.gatewayMode === 'live' ||
+            deposit.environment === 'production');
+        const isMockInProdOrStaging =
+          (deposit.provider === 'mock' || depositProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          recNodeEnv === 'production';
+        const isTestBlocked =
+          isDepositTestOrMock &&
+          (recIsProd ||
+            isMockInProdOrStaging ||
+            (recIsStaging &&
+              !(recTestAllowed && isRazorpayTestMode(process.env) && deposit.provider === 'razorpay')));
+
         if (
           deposit.provider === 'bank_transfer' ||
           ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(deposit.status) ||
-          ((deposit.isTest === true || deposit.provider === 'mock') && process.env.NODE_ENV === 'production')
+          isDepositProvenanceUncertain ||
+          isLiveInStaging ||
+          isTestBlocked
         ) {
           await WebhookEvent.updateOne(
             { _id: eventDoc._id },
@@ -271,6 +313,52 @@ export const reconcileSingleStaleWebhookEvent = async (eventDoc, options = {}) =
           : await populatedPaymentQuery;
 
       if (payment) {
+        const {
+          nodeEnv: payRecNodeEnv,
+          isProduction: payRecIsProd,
+          isStaging: payRecIsStaging,
+          razorpayTestModeAllowed: payRecTestAllowed,
+        } = resolveDeploymentEnv(process.env);
+        const paymentProvenance = classifyFinancialRecordProvenance(payment, { kind: 'payment' });
+        const isPaymentProvenanceUncertain =
+          payRecNodeEnv === 'production' &&
+          (paymentProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS ||
+            paymentProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY);
+        const paymentIsTest = isTestPaymentRecord(payment);
+        const paymentDevSimBlocked =
+          (payment.gateway === 'dev_simulation' ||
+            payment.metadata?.isDevSimulation === true ||
+            paymentProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          payRecNodeEnv === 'production';
+        const paymentLiveInStaging =
+          payRecIsStaging &&
+          (paymentProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+            payment.gatewayMode === 'live' ||
+            payment.environment === 'production');
+        const paymentTestBlocked =
+          paymentIsTest &&
+          (payRecIsProd ||
+            paymentDevSimBlocked ||
+            (payRecIsStaging &&
+              !(payRecTestAllowed && isRazorpayTestMode(process.env) && payment.gateway === 'razorpay')));
+
+        if (isPaymentProvenanceUncertain || paymentLiveInStaging || paymentTestBlocked) {
+          await WebhookEvent.updateOne(
+            { _id: eventDoc._id },
+            {
+              $set: {
+                status: 'quarantined',
+                lastErrorCategory: 'UNSUPPORTED_WEBHOOK_PAYMENT_STATE',
+                lastErrorMessage: `Webhook reconciliation blocked for payment ${payment.orderId} across environment boundary`,
+                'metadata.requiresManualReview': true,
+                'metadata.quarantinedAt': new Date(),
+              },
+            },
+            sessionOpt
+          );
+          return { status: 'quarantined', reason: 'payment_environment_isolation_blocked' };
+        }
+
         if (payment.userPlan) {
           await WebhookEvent.updateOne(
             { _id: eventDoc._id },
@@ -567,6 +655,10 @@ let isSchedulerActive = false;
  */
 export const startWebhookReconciliationScheduler = (options = {}) => {
   if (schedulerTimer || isSchedulerActive) {
+    return;
+  }
+
+  if (!isSchedulerEnabled('WEBHOOK_RECONCILIATION_SCHEDULER_ENABLED')) {
     return;
   }
 

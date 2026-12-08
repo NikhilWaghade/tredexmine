@@ -11,7 +11,17 @@ import {
   isRazorpayConfigured,
   getRazorpayInstance,
   verifyPaymentSignature,
+  getRazorpayKeyMode,
+  isRazorpayTestMode,
 } from '../config/razorpay.js';
+import {
+  resolveDeploymentEnv,
+  isFinancialOperationsEnabled,
+} from '../config/validateEnv.js';
+import {
+  classifyFinancialRecordProvenance,
+  FINANCIAL_PROVENANCE,
+} from '../config/financialProvenance.js';
 import { isTransactionSupported } from './planService.js';
 import { encryptPayoutData, decryptPayoutData } from '../utils/cryptoService.js';
 import {
@@ -185,22 +195,222 @@ export const validateBankSettlementEvidence = ({
 };
 
 /**
- * Prevent crediting test/mock deposits onto live wallets or in production.
+ * Identify whether a deposit carries test, mock, or staging-sandbox provenance.
  */
-const assertNotTestToLiveDeposit = (deposit, wallet = null) => {
-  const isDepositTest = deposit?.isTest === true || deposit?.provider === 'mock';
+export const isTestDepositRecord = (deposit) => {
+  if (!deposit) return false;
+  const provenance = classifyFinancialRecordProvenance(deposit, { kind: 'deposit' });
+  if (
+    provenance === FINANCIAL_PROVENANCE.MOCK ||
+    provenance === FINANCIAL_PROVENANCE.STAGING ||
+    provenance === FINANCIAL_PROVENANCE.VERIFIED_SANDBOX
+  ) {
+    return true;
+  }
+  const notesEnv = String(deposit?.metadata?.notes?.environment || '').trim().toLowerCase();
+  return Boolean(
+    deposit.isTest === true ||
+      deposit.provider === 'mock' ||
+      deposit.gatewayMode === 'test' ||
+      deposit.gatewayMode === 'mock' ||
+      deposit.environment === 'staging' ||
+      deposit.metadata?.gatewayMode === 'test' ||
+      deposit.metadata?.isRazorpayTestMode === true ||
+      deposit.metadata?.appEnv === 'staging' ||
+      notesEnv === 'development' ||
+      notesEnv === 'test'
+  );
+};
+
+const assertFinancialOperationsEnabled = () => {
+  if (!isFinancialOperationsEnabled()) {
+    const error = new Error(
+      'Financial operations are currently paused pending operational activation.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_FINANCIAL_OPERATIONS_DISABLED';
+    throw error;
+  }
+};
+
+/**
+ * Prevent crediting test/mock/ambiguous/contradictory deposits onto live wallets or in live production,
+ * and prevent staging from processing live-mode financial records.
+ */
+export const assertNotTestToLiveDeposit = (deposit, wallet = null) => {
+  const { nodeEnv, isProduction, isStaging, razorpayTestModeAllowed } =
+    resolveDeploymentEnv(process.env);
+  const provenance = classifyFinancialRecordProvenance(deposit, { kind: 'deposit' });
+
+  if (
+    nodeEnv === 'production' &&
+    (provenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+      provenance === FINANCIAL_PROVENANCE.AMBIGUOUS)
+  ) {
+    const error = new Error(
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+        ? 'Deposit record contains contradictory environment provenance and cannot be processed'
+        : 'Deposit record lacks verified environment provenance and cannot be processed'
+    );
+    error.statusCode = 403;
+    error.code =
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+        ? 'ERR_PROVENANCE_CONTRADICTORY'
+        : 'ERR_PROVENANCE_AMBIGUOUS';
+    throw error;
+  }
+
+  if (
+    isStaging &&
+    (provenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+      deposit?.gatewayMode === 'live' ||
+      deposit?.environment === 'production')
+  ) {
+    const error = new Error('Live financial deposit records cannot be processed in staging');
+    error.statusCode = 403;
+    error.code = 'ERR_STAGING_LIVE_RECORD_BLOCKED';
+    throw error;
+  }
+
+  if (isProduction && wallet && (wallet.isTest === true || wallet.environment === 'staging')) {
+    const error = new Error('Test or staging wallets cannot credit live deposits in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  if (isStaging && wallet && (wallet.isTest !== true || wallet.environment === 'production')) {
+    const error = new Error('Staging test deposits can only credit isolated staging wallets');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  const isDepositTest = isTestDepositRecord(deposit);
   if (!isDepositTest) return;
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const isLiveWallet = wallet && wallet.isTest === false;
+  // Mock deposits are permanently blocked in production AND staging (NODE_ENV=production)
+  if ((deposit?.provider === 'mock' || provenance === FINANCIAL_PROVENANCE.MOCK) && nodeEnv === 'production') {
+    const error = new Error('Mock deposits cannot be credited in production or staging');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  const isLiveWallet =
+    wallet && (wallet.isTest === false || wallet.environment === 'production');
   const isTestBankDepositInLiveBankMode =
     deposit?.provider === 'bank_transfer' && !isTestModeActive();
 
-  if (isProd || isLiveWallet || isTestBankDepositInLiveBankMode) {
+  if (isLiveWallet || isTestBankDepositInLiveBankMode) {
     const error = new Error('Test or mock deposits cannot be credited to live wallets');
     error.statusCode = 403;
     error.code = 'ERR_PRODUCTION_BLOCKED';
     throw error;
+  }
+
+  if (isProduction) {
+    const error = new Error('Test or mock deposits cannot be credited to live wallets');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  if (isStaging) {
+    const isGenuineStagingRazorpay =
+      razorpayTestModeAllowed &&
+      isRazorpayTestMode(process.env) &&
+      deposit?.provider === 'razorpay' &&
+      deposit?.gatewayMode !== 'live' &&
+      deposit?.environment !== 'production' &&
+      provenance !== FINANCIAL_PROVENANCE.MOCK &&
+      provenance !== FINANCIAL_PROVENANCE.CONTRADICTORY;
+
+    if (!isGenuineStagingRazorpay) {
+      const error = new Error('Test or mock deposits are not authorized for this staging wallet');
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+
+    if (wallet && (wallet.isTest !== true || wallet.environment === 'production')) {
+      const error = new Error('Staging test deposits can only credit isolated staging wallets');
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+  }
+};
+
+/**
+ * Enforce strict environment isolation across withdrawal, refund, payout, and admin review flows.
+ */
+export const assertWithdrawalEnvironmentCompatible = (withdrawal, wallet = null) => {
+  const { nodeEnv, appEnv, isProduction, isStaging } = resolveDeploymentEnv(process.env);
+  const provenance = classifyFinancialRecordProvenance(withdrawal, { kind: 'withdrawal' });
+
+  if (
+    nodeEnv === 'production' &&
+    (provenance === FINANCIAL_PROVENANCE.AMBIGUOUS ||
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY)
+  ) {
+    const error = new Error(
+      'Withdrawal record lacks verified environment provenance and cannot be processed automatically'
+    );
+    error.statusCode = 403;
+    error.code =
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+        ? 'ERR_PROVENANCE_CONTRADICTORY'
+        : 'ERR_PROVENANCE_AMBIGUOUS';
+    throw error;
+  }
+
+  if (isProduction) {
+    if (
+      withdrawal?.isTest === true ||
+      withdrawal?.environment === 'staging' ||
+      provenance === FINANCIAL_PROVENANCE.VERIFIED_SANDBOX ||
+      provenance === FINANCIAL_PROVENANCE.STAGING ||
+      provenance === FINANCIAL_PROVENANCE.MOCK
+    ) {
+      const error = new Error('Test or staging withdrawals cannot be processed in production');
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+    if (wallet && (wallet.isTest === true || wallet.environment === 'staging')) {
+      const error = new Error('Test or staging wallets cannot process withdrawals in production');
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+  }
+
+  if (isStaging) {
+    if (
+      provenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+      withdrawal?.environment === 'production'
+    ) {
+      const error = new Error('Live withdrawal records cannot be processed in staging');
+      error.statusCode = 403;
+      error.code = 'ERR_STAGING_LIVE_RECORD_BLOCKED';
+      throw error;
+    }
+    if (
+      provenance === FINANCIAL_PROVENANCE.MOCK ||
+      (appEnv === 'staging' && withdrawal?.isTest !== true)
+    ) {
+      const error = new Error('Withdrawal record is not valid for staging environment');
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+    if (wallet && (wallet.isTest !== true || wallet.environment === 'production')) {
+      const error = new Error('Live wallets cannot process withdrawals in staging');
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
   }
 };
 
@@ -230,6 +440,14 @@ export const persistAuditLog = async (auditData, sessionOpt = {}) => {
   return AuditLog.create(normalizedData);
 };
 
+const safeFindWalletByUser = async (userId) => {
+  if (!userId) return null;
+  if (mongoose.connection?.readyState === 1 || Wallet.findOne !== mongoose.Model.findOne) {
+    return Wallet.findOne({ user: userId });
+  }
+  return null;
+};
+
 /**
  * Automatically create a new wallet for a user
  * @param {string|mongoose.Types.ObjectId} userId
@@ -241,13 +459,18 @@ export const createWalletForUser = async (userId) => {
     return existingWallet;
   }
 
-  const wallet = await Wallet.create({
+  const { isStaging, isProduction } = resolveDeploymentEnv(process.env);
+  const walletPayload = {
     user: userId,
     balance: 0,
     referralIncome: 0,
     planIncome: 0,
     totalWithdrawn: 0,
-  });
+    ...(isStaging ? { isTest: true, environment: 'staging' } : {}),
+    ...(isProduction ? { isTest: false, environment: 'production' } : {}),
+  };
+
+  const wallet = await Wallet.create(walletPayload);
 
   return wallet;
 };
@@ -1454,15 +1677,57 @@ export const createDepositIntent = async (
     throw error;
   }
 
-  // 2. Ensure user has a wallet
+  // 2. Ensure user has a wallet and enforce environment compatibility
+  const { appEnv, isProduction, isStaging, razorpayTestModeAllowed } =
+    resolveDeploymentEnv(process.env);
   const wallet = await getWalletByUserId(userId);
+  if (isProduction && (wallet?.isTest === true || wallet?.environment === 'staging')) {
+    const error = new Error('Staging or test wallets cannot initiate deposits in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+  if (isStaging && (wallet?.isTest !== true || wallet?.environment === 'production')) {
+    const error = new Error('Live wallets cannot initiate deposits in staging');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
 
-  // 3. Check gateway availability before claiming any reservation
+  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
+  const existingDepositByKey = trimmedKey
+    ? await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey })
+    : null;
+
+  // Fail-closed gate on NEW deposit creation while allowing safe replay of existing keys
+  if (!existingDepositByKey) {
+    assertFinancialOperationsEnabled();
+  }
+
+  // 3. Check gateway availability and environment-key isolation before claiming any reservation
   let razorpay = null;
+  let razorpayKeyMode = null;
+
   if (selectedProvider === 'razorpay') {
     if (!isRazorpayConfigured()) {
       const error = new Error('Payment gateway is currently unconfigured or disabled');
       error.statusCode = 503;
+      throw error;
+    }
+
+    razorpayKeyMode = getRazorpayKeyMode(process.env);
+    if (isProduction && razorpayKeyMode === 'test') {
+      const error = new Error('Razorpay Test Mode credentials are not permitted in production');
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+    if (isStaging && (!razorpayTestModeAllowed || razorpayKeyMode !== 'test')) {
+      const error = new Error(
+        'Staging deposits require RAZORPAY_TEST_MODE_ALLOWED=true and valid rzp_test_ credentials'
+      );
+      error.statusCode = 403;
+      error.code = 'ERR_STAGING_TEST_MODE_REQUIRED';
       throw error;
     }
 
@@ -1475,14 +1740,25 @@ export const createDepositIntent = async (
     ensureRazorpayOrderTimeouts(razorpay);
   }
 
+  const isStagingRazorpayTest =
+    selectedProvider === 'razorpay' && isStaging && razorpayKeyMode === 'test';
+  const resolvedIsTest = selectedProvider === 'mock' || isStagingRazorpayTest;
+  const resolvedGatewayMode =
+    selectedProvider === 'mock'
+      ? 'mock'
+      : razorpayKeyMode === 'test'
+        ? 'test'
+        : razorpayKeyMode === 'live'
+          ? 'live'
+          : undefined;
+
   // 4. Database-backed fenced idempotency reservation / replay / reclaim
-  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
   const reservationToken = crypto.randomBytes(12).toString('hex');
   let claimedReservation = null;
   let requiresReceiptRecoveryOnly = false;
 
   if (trimmedKey) {
-    const existingDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
+    const existingDeposit = existingDepositByKey;
     if (existingDeposit) {
       const resolved = await resolveExistingOrReclaimReservation(existingDeposit, {
         userId,
@@ -1513,14 +1789,19 @@ export const createDepositIntent = async (
           metadata: {
             notes: {
               type: 'wallet_deposit',
-              environment: process.env.NODE_ENV || 'development',
+              environment: appEnv,
             },
+            appEnv,
+            ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
+            ...(razorpayKeyMode === 'test' ? { isRazorpayTestMode: true } : {}),
             intentReservationState: 'reserving',
             reservationToken,
             leaseExpiresAt: initialExpiry,
             reservationStartedAt: new Date(),
           },
-          isTest: selectedProvider === 'mock',
+          isTest: resolvedIsTest,
+          ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
+          environment: appEnv,
         });
       } catch (createErr) {
         if (createErr.code === 11000 || String(createErr?.message || '').includes('E11000')) {
@@ -1720,11 +2001,16 @@ export const createDepositIntent = async (
       metadata: {
         notes: {
           type: 'wallet_deposit',
-          environment: process.env.NODE_ENV || 'development',
+          environment: appEnv,
         },
+        appEnv,
+        ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
+        ...(razorpayKeyMode === 'test' ? { isRazorpayTestMode: true } : {}),
         ...(selectedProvider === 'mock' ? { mockSignature } : {}),
       },
-      isTest: selectedProvider === 'mock',
+      isTest: resolvedIsTest,
+      ...(resolvedGatewayMode ? { gatewayMode: resolvedGatewayMode } : {}),
+      environment: appEnv,
     });
 
     return formatDepositIntentResponse(deposit, { isIdempotent: false, mockSignature });
@@ -1799,7 +2085,15 @@ export const processDepositCredit = async ({
   const effectivePaymentId = paymentId || deposit.paymentId || undefined;
 
   // Never credit test/mock deposits onto live wallets or in production
-  assertNotTestToLiveDeposit(deposit);
+  const { isStaging, isProduction } = resolveDeploymentEnv(process.env);
+  assertNotTestToLiveDeposit(deposit, await safeFindWalletByUser(deposit.user));
+  if (
+    (isTestDepositRecord(deposit) || isStaging) &&
+    (mongoose.connection?.readyState === 1 || Wallet.findOne !== mongoose.Model.findOne)
+  ) {
+    const precheckWallet = await getWalletByUserId(userId);
+    assertNotTestToLiveDeposit(deposit, precheckWallet);
+  }
 
   // Prevent PENDING_VERIFICATION, ON_HOLD, REJECTED, or manual bank_transfer deposits
   // from being credited via generic or unintended code paths
@@ -1971,11 +2265,15 @@ export const processDepositCredit = async ({
     let balanceBefore = existingWallet.balance;
 
     if (!alreadyProcessedInWallet) {
+      assertNotTestToLiveDeposit(deposit, existingWallet);
+      const walletFilter = {
+        user: userId,
+        processedOperations: { $ne: depositRef },
+        ...(isStaging && isTestDepositRecord(deposit) ? { isTest: true } : {}),
+        ...(isProduction ? { isTest: { $ne: true } } : {}),
+      };
       const walletQuery = Wallet.findOneAndUpdate(
-        {
-          user: userId,
-          processedOperations: { $ne: depositRef },
-        },
+        walletFilter,
         {
           $inc: { balance: depositAmount },
           $addToSet: { processedOperations: depositRef },
@@ -1988,11 +2286,21 @@ export const processDepositCredit = async ({
           : await walletQuery;
 
       if (!updatedWallet) {
-        updatedWallet = await getWalletByUserId(userId);
+        const rechecked = await getWalletByUserId(userId);
+        assertNotTestToLiveDeposit(deposit, rechecked);
+        if (
+          Array.isArray(rechecked?.processedOperations) &&
+          rechecked.processedOperations.includes(depositRef)
+        ) {
+          updatedWallet = rechecked;
+        }
       }
-      balanceAfter = updatedWallet.balance;
-      balanceBefore = Math.round((updatedWallet.balance - depositAmount) * 100) / 100;
+      balanceAfter = updatedWallet?.balance;
+      balanceBefore = updatedWallet
+        ? Math.round((updatedWallet.balance - depositAmount) * 100) / 100
+        : 0;
     } else {
+      assertNotTestToLiveDeposit(deposit, existingWallet);
       updatedWallet = existingWallet;
       balanceAfter = existingWallet.balance;
       balanceBefore = Math.round((existingWallet.balance - depositAmount) * 100) / 100;
@@ -2038,6 +2346,10 @@ export const processDepositCredit = async ({
       reference: deposit.depositReference,
       balanceBefore,
       balanceAfter,
+      ...(isTestDepositRecord(deposit) ? { isTest: true } : deposit.isTest === false ? { isTest: false } : {}),
+      ...(deposit.environment || isStaging || isProduction
+        ? { environment: deposit.environment || resolveDeploymentEnv(process.env).appEnv }
+        : {}),
     };
 
     let transactionRecord = null;
@@ -2141,15 +2453,8 @@ export const reconcileDepositRecord = async (depositReference) => {
   }
 
   const existingTx = await Transaction.findOne({ reference: depositReference });
-  const wallet = await getWalletByUserId(deposit.user);
-  assertNotTestToLiveDeposit(deposit, wallet);
 
-  const depositRef = deposit.depositReference;
-  const walletAlreadyCredited =
-    (Array.isArray(wallet.processedOperations) && wallet.processedOperations.includes(depositRef)) ||
-    deposit.metadata?.walletCredited === true;
-
-  // Fully consistent case: deposit is completed and ledger entry exists
+  // Fully consistent case: already-completed deposit with ledger entry is preserved read-only
   if ((deposit.status === 'completed' || deposit.status === 'COMPLETED') && existingTx) {
     return {
       status: 'consistent',
@@ -2158,6 +2463,14 @@ export const reconcileDepositRecord = async (depositReference) => {
       transaction: existingTx,
     };
   }
+
+  const wallet = await getWalletByUserId(deposit.user);
+  assertNotTestToLiveDeposit(deposit, wallet);
+
+  const depositRef = deposit.depositReference;
+  const walletAlreadyCredited =
+    (Array.isArray(wallet.processedOperations) && wallet.processedOperations.includes(depositRef)) ||
+    deposit.metadata?.walletCredited === true;
 
   // Case 1: Transaction ledger entry exists, but deposit document status was not marked completed
   if (existingTx && deposit.status !== 'completed') {
@@ -2358,10 +2671,14 @@ export const reconcileDepositRecord = async (depositReference) => {
       };
     }
 
+    const { isStaging: reconcileStaging, isProduction: reconcileProd, appEnv: reconcileAppEnv } =
+      resolveDeploymentEnv(process.env);
     const updatedWallet = await Wallet.findOneAndUpdate(
       {
         user: deposit.user,
         processedOperations: { $ne: depositRef },
+        ...(reconcileStaging && isTestDepositRecord(deposit) ? { isTest: true } : {}),
+        ...(reconcileProd ? { isTest: { $ne: true } } : {}),
       },
       {
         $inc: { balance: deposit.amount },
@@ -2373,6 +2690,7 @@ export const reconcileDepositRecord = async (depositReference) => {
     if (!updatedWallet) {
       // Check if credited concurrently
       const recheckWallet = await getWalletByUserId(deposit.user);
+      assertNotTestToLiveDeposit(deposit, recheckWallet);
       if (
         Array.isArray(recheckWallet.processedOperations) &&
         recheckWallet.processedOperations.includes(depositRef)
@@ -2399,6 +2717,10 @@ export const reconcileDepositRecord = async (depositReference) => {
         reference: deposit.depositReference,
         balanceBefore,
         balanceAfter,
+        ...(isTestDepositRecord(deposit) ? { isTest: true } : deposit.isTest === false ? { isTest: false } : {}),
+        ...(deposit.environment || reconcileStaging || reconcileProd
+          ? { environment: deposit.environment || reconcileAppEnv }
+          : {}),
       });
     } catch (createErr) {
       if (createErr.code === 11000 || String(createErr.message).includes('E11000')) {
@@ -2476,7 +2798,7 @@ export const verifyDeposit = async (
     throw error;
   }
 
-  assertNotTestToLiveDeposit(deposit);
+  assertNotTestToLiveDeposit(deposit, await safeFindWalletByUser(deposit.user));
 
   // 3. Idempotency safeguard: if already completed, return immediately without duplicate credit
   if (deposit.status === 'completed' || deposit.status === 'COMPLETED') {
@@ -2845,6 +3167,9 @@ export const createWithdrawalRequest = async (
     };
   }
 
+  // 2b. Fail-closed global financial operations gate before any new withdrawal mutation
+  assertFinancialOperationsEnabled();
+
   // 3. Enforce manual withdrawal feature flag server-side before creating any new request
   if (!isManualWithdrawalEnabled()) {
     const error = new Error('Manual withdrawals are currently disabled');
@@ -2865,8 +3190,21 @@ export const createWithdrawalRequest = async (
     throw error;
   }
 
-  // 4. Ensure wallet exists and check available balance
+  // 4b. Ensure wallet exists, enforce environment isolation, and check available balance
+  const { appEnv, isProduction, isStaging } = resolveDeploymentEnv(process.env);
   const wallet = await getWalletByUserId(userId);
+  if (isProduction && (wallet?.isTest === true || wallet?.environment === 'staging')) {
+    const error = new Error('Staging or test wallets cannot request withdrawals in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+  if (isStaging && (wallet?.isTest !== true || wallet?.environment === 'production')) {
+    const error = new Error('Live wallets cannot request withdrawals in staging');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
   if (wallet.balance < numAmount) {
     const error = new Error('Insufficient withdrawable wallet balance');
     error.statusCode = 400;
@@ -2978,7 +3316,8 @@ export const createWithdrawalRequest = async (
         },
       ],
       refundIssued: false,
-      isTest: isTestModeActive(),
+      isTest: isStaging || isTestModeActive(),
+      environment: appEnv,
     };
 
     if (transactionStarted && session) {
@@ -3002,6 +3341,8 @@ export const createWithdrawalRequest = async (
       reference: withdrawalReference,
       balanceBefore,
       balanceAfter,
+      isTest: withdrawalData.isTest,
+      environment: appEnv,
     };
 
     if (transactionStarted && session) {
@@ -3093,6 +3434,14 @@ export const createWithdrawalRequest = async (
  * @returns {Promise<Object>}
  */
 export const cancelWithdrawalRequest = async (userId, withdrawalId) => {
+  // 1b. Verify withdrawal environment provenance before refund CAS claim
+  if (mongoose.connection?.readyState === 1 || Withdrawal.findOne !== mongoose.Model.findOne) {
+    const preCheck = await Withdrawal.findOne({ _id: withdrawalId, user: userId });
+    if (preCheck) {
+      assertWithdrawalEnvironmentCompatible(preCheck, await safeFindWalletByUser(userId));
+    }
+  }
+
   // 1. Session setup for MongoDB multi-document transactions where supported
   let session = null;
   let ownSession = false;
@@ -3574,6 +3923,7 @@ export const resolveQuarantinedWithdrawalAdmin = async (adminId, withdrawalId, p
 
   // 4. Fetch current wallet state and snapshot before-state
   const wallet = await getWalletByUserId(withdrawal.user);
+  assertWithdrawalEnvironmentCompatible(withdrawal, wallet);
   const refundRef = `REFUND-${withdrawal.withdrawalReference}`;
   const existingTx = await Transaction.findOne({ reference: refundRef });
 
@@ -3895,6 +4245,10 @@ export const approveWithdrawalAdmin = async (adminId, withdrawalId, options = {}
 
   const existingBefore = await Withdrawal.findById(withdrawalId);
   if (existingBefore) {
+    assertWithdrawalEnvironmentCompatible(
+      existingBefore,
+      await safeFindWalletByUser(existingBefore.user)
+    );
     previousStatus = existingBefore.status;
   }
 
@@ -3998,6 +4352,13 @@ export const approveWithdrawalAdmin = async (adminId, withdrawalId, options = {}
  */
 export const rejectWithdrawalAdmin = async (adminId, withdrawalId, reason) => {
   const rejectionReason = String(reason || 'Rejected by administrator').trim();
+
+  if (mongoose.connection?.readyState === 1 || Withdrawal.findById !== mongoose.Model.findById) {
+    const preCheck = await Withdrawal.findById(withdrawalId);
+    if (preCheck) {
+      assertWithdrawalEnvironmentCompatible(preCheck, await safeFindWalletByUser(preCheck.user));
+    }
+  }
 
   // 1. Session setup for MongoDB multi-document transactions where supported
   let session = null;
@@ -4250,6 +4611,14 @@ export const updateWithdrawalStatusAdmin = async (
 ) => {
   const targetStatus = String(status || '').toUpperCase();
   const trimmedNotes = adminNotes ? String(adminNotes).trim() : undefined;
+
+  // 1b. Verify withdrawal environment provenance before admin status update
+  if (mongoose.connection?.readyState === 1 || Withdrawal.findById !== mongoose.Model.findById) {
+    const preCheck = await Withdrawal.findById(withdrawalId);
+    if (preCheck) {
+      assertWithdrawalEnvironmentCompatible(preCheck, await safeFindWalletByUser(preCheck.user));
+    }
+  }
 
   // 1. Session setup for MongoDB multi-document transactions where supported
   let session = null;
@@ -4677,6 +5046,8 @@ export const reconcileWithdrawalRefund = async (idOrReference) => {
       transaction: existingTx,
     };
   }
+
+  assertWithdrawalEnvironmentCompatible(withdrawal, await safeFindWalletByUser(withdrawal.user));
 
   // If status is terminal and NOT one that expects a refund (e.g. COMPLETED or PENDING without claim)
   if (!['CANCELLED', 'REJECTED', 'FAILED'].includes(withdrawal.status)) {
@@ -5182,6 +5553,11 @@ export const revealWithdrawalPayoutAdmin = async (adminId, withdrawalId, ipAddre
     throw error;
   }
 
+  assertWithdrawalEnvironmentCompatible(
+    withdrawal,
+    await safeFindWalletByUser(withdrawal.user?._id || withdrawal.user)
+  );
+
   let decrypted = null;
   if (
     withdrawal.payoutDetails?.encryptedData &&
@@ -5256,6 +5632,21 @@ export const submitBankDepositRequest = async (
   userId,
   { amount, utr, paymentDate, payerName, receiptNotes, receiptUrl, idempotencyKey }
 ) => {
+  // 0. Idempotency pre-check before blocking replay of an already-submitted request
+  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
+  if (trimmedKey) {
+    const existingDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
+    if (existingDeposit) {
+      return {
+        deposit: existingDeposit,
+        isIdempotent: true,
+      };
+    }
+  }
+
+  // 0b. Fail-closed global financial operations gate for new bank deposits
+  assertFinancialOperationsEnabled();
+
   // 1. Feature flag check
   if (!isBankDepositEnabled()) {
     const error = new Error('Bank transfer deposits are currently disabled');
@@ -5263,8 +5654,21 @@ export const submitBankDepositRequest = async (
     throw error;
   }
 
-  // 2. Ensure user has a wallet
+  // 2. Ensure user has a wallet and enforce environment compatibility
+  const { appEnv, isProduction, isStaging } = resolveDeploymentEnv(process.env);
   const wallet = await getWalletByUserId(userId);
+  if (isProduction && (wallet?.isTest === true || wallet?.environment === 'staging')) {
+    const error = new Error('Staging or test wallets cannot submit deposits in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+  if (isStaging && (wallet?.isTest !== true || wallet?.environment === 'production')) {
+    const error = new Error('Live wallets cannot submit deposits in staging');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
 
   // 3. Validate amount consistently
   const numAmount = validateDepositAmountValue(amount);
@@ -5317,8 +5721,7 @@ export const submitBankDepositRequest = async (
   }
   const trimmedPayerName = payerName.trim().slice(0, 80);
 
-  // 8. Idempotency pre-check
-  const trimmedKey = idempotencyKey ? String(idempotencyKey).trim() : null;
+  // 8. Non-idempotent fallback or post-validation duplicate check
   if (trimmedKey) {
     const existingDeposit = await Deposit.findOne({ user: userId, idempotencyKey: trimmedKey });
     if (existingDeposit) {
@@ -5341,6 +5744,8 @@ export const submitBankDepositRequest = async (
     currency: 'INR',
     depositReference,
     provider: 'bank_transfer',
+    gatewayMode: 'manual',
+    environment: appEnv,
     status: 'PENDING_VERIFICATION',
     utr: trimmedUtr,
     payerName: trimmedPayerName,
@@ -5359,8 +5764,10 @@ export const submitBankDepositRequest = async (
     metadata: {
       submissionChannel: 'bank_transfer_manual',
       verificationMethod: 'bank_statement_review',
+      gatewayMode: 'manual',
+      appEnv,
     },
-    isTest: isTestModeActive(),
+    isTest: isStaging || isTestModeActive(),
   });
 
   return {
@@ -5408,7 +5815,7 @@ export const approveDepositAdmin = async (adminId, depositId, options = {}) => {
     throw error;
   }
 
-  assertNotTestToLiveDeposit(deposit);
+  assertNotTestToLiveDeposit(deposit, await safeFindWalletByUser(deposit.user));
 
   if (!['PENDING_VERIFICATION', 'ON_HOLD'].includes(deposit.status)) {
     const error = new Error(`Cannot approve deposit with status ${deposit.status}`);
@@ -5650,6 +6057,7 @@ export const holdDepositAdmin = async (adminId, depositId, options = {}) => {
  * @returns {Promise<Object>}
  */
 export const processWithdrawalAdmin = async (adminId, withdrawalId, { utr, adminNotes } = {}) => {
+  assertFinancialOperationsEnabled();
   const trimmedUtr = normalizeAndValidateUtr(utr);
   const trimmedNotes = adminNotes ? String(adminNotes).trim() : 'Bank transfer initiated with UTR';
 
@@ -5659,6 +6067,8 @@ export const processWithdrawalAdmin = async (adminId, withdrawalId, { utr, admin
     error.statusCode = 404;
     throw error;
   }
+
+  assertWithdrawalEnvironmentCompatible(existing, await safeFindWalletByUser(existing.user));
 
   if (existing.status !== 'APPROVED') {
     const error = new Error(
@@ -5778,6 +6188,8 @@ export const completeWithdrawalAdmin = async (
     throw error;
   }
 
+  assertWithdrawalEnvironmentCompatible(withdrawal, await safeFindWalletByUser(withdrawal.user));
+
   if (withdrawal.status === 'COMPLETED') {
     return {
       success: true,
@@ -5786,6 +6198,8 @@ export const completeWithdrawalAdmin = async (
       withdrawal,
     };
   }
+
+  assertFinancialOperationsEnabled();
 
   if (withdrawal.status !== 'PROCESSING') {
     const error = new Error(

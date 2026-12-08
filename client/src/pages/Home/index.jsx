@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { ROUTES } from '../../constants';
 import { Container, Button, Card, SectionHeader } from '../../components/common';
 import { planService } from '../../services';
+import { isRequestCanceled } from '../../services/readRequest';
 import { useAuth } from '../../context';
 import { PlanCard } from '../Plans/PlanCard';
 import { PlanDetailsModal } from '../Plans/PlanDetailsModal';
@@ -22,37 +23,60 @@ export function HomePage() {
   // FAQ accordion state
   const [openFaq, setOpenFaq] = useState(null);
 
+  const isMountedRef = useRef(true);
+  const plansControllerRef = useRef(null);
+
+  const loadActivePlans = useCallback(async ({ forceRefresh = false } = {}) => {
+    if (plansControllerRef.current) {
+      plansControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    plansControllerRef.current = controller;
+
+    setPlansLoading(true);
+    setPlansError(null);
+
+    try {
+      const res = await planService.getPlans({
+        signal: controller.signal,
+        forceRefresh,
+      });
+      if (!isMountedRef.current || controller.signal.aborted) return;
+
+      if (res?.success && Array.isArray(res.plans)) {
+        setPlans(res.plans);
+      } else {
+        setPlansError('Unable to load investment plans right now. Please try again.');
+      }
+    } catch (err) {
+      if (isRequestCanceled(err) || controller.signal.aborted || !isMountedRef.current) {
+        return;
+      }
+      console.error('[HomePage] Failed to fetch active plans:', err);
+      setPlansError('Unable to load investment plans right now. Please check your connection and try again.');
+    } finally {
+      if (isMountedRef.current && !controller.signal.aborted) {
+        setPlansLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
-    let isMounted = true;
-    const fetchActivePlans = async () => {
-      try {
-        setPlansLoading(true);
-        setPlansError(null);
-        const res = await planService.getPlans();
-        if (isMounted) {
-          if (res.success && Array.isArray(res.plans)) {
-            setPlans(res.plans);
-          } else {
-            setPlans([]);
-          }
-        }
-      } catch (err) {
-        if (isMounted) {
-          console.error('[HomePage] Failed to fetch active plans:', err);
-          setPlansError('Unable to load investment plans. Please try again shortly.');
-        }
-      } finally {
-        if (isMounted) {
-          setPlansLoading(false);
-        }
+    isMountedRef.current = true;
+    const microtask = Promise.resolve().then(() => {
+      if (isMountedRef.current) {
+        loadActivePlans();
+      }
+    });
+    void microtask;
+    return () => {
+      isMountedRef.current = false;
+      if (plansControllerRef.current) {
+        plansControllerRef.current.abort();
+        plansControllerRef.current = null;
       }
     };
-
-    fetchActivePlans();
-    return () => {
-      isMounted = false;
-    };
-  }, []);
+  }, [loadActivePlans]);
 
   const handlePurchaseClick = (plan) => {
     if (!isAuthenticated) {
@@ -179,7 +203,7 @@ export function HomePage() {
     },
     {
       q: 'How does the Refer & Earn program work?',
-      a: 'Share your unique referral code with friends. When a referred user signs up and activates their first eligible mining plan, you automatically receive a flat ₹300 referral reward credited directly to your wallet.',
+      a: 'Share your unique referral code with friends. When a referred user signs up and activates an eligible mining plan, you earn tiered referral rewards from ₹100 up to ₹500 credited to your wallet upon payment verification.',
     },
   ];
 
@@ -263,19 +287,38 @@ export function HomePage() {
           </div>
 
           {plansLoading ? (
-            <div className="py-16 flex flex-col items-center justify-center gap-4 text-gray-400">
-              <svg className="animate-spin w-8 h-8 text-[#7A56D6]" fill="none" viewBox="0 0 24 24">
-                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
-              </svg>
-              <p className="text-sm">Retrieving active plan catalogue...</p>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8" aria-label="Loading active investment plans">
+              {[1, 2, 3].map((n) => (
+                <div
+                  key={n}
+                  className="h-80 rounded-2xl bg-white/[0.02] border border-purple-900/20 p-6 flex flex-col justify-between animate-pulse"
+                >
+                  <div>
+                    <div className="h-5 w-24 bg-white/5 rounded-full mb-4" />
+                    <div className="h-7 w-2/3 bg-white/5 rounded mb-3" />
+                    <div className="h-4 w-full bg-white/5 rounded mb-6" />
+                    <div className="h-10 w-1/2 bg-white/5 rounded" />
+                  </div>
+                  <div className="h-10 w-full bg-white/5 rounded-xl" />
+                </div>
+              ))}
             </div>
           ) : plansError ? (
             <div className="p-6 rounded-2xl bg-rose-950/40 border border-rose-800/60 text-center max-w-md mx-auto">
               <p className="text-sm text-rose-300 mb-4">{plansError}</p>
-              <Button to={ROUTES.PLANS} variant="outline" size="sm">
-                View Plans Page
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <Button
+                  type="button"
+                  onClick={() => loadActivePlans({ forceRefresh: true })}
+                  variant="primary"
+                  size="sm"
+                >
+                  Retry Loading Plans
+                </Button>
+                <Button to={ROUTES.PLANS} variant="outline" size="sm">
+                  View Plans Page
+                </Button>
+              </div>
             </div>
           ) : plans.length === 0 ? (
             <div className="text-center py-12 text-gray-400">
@@ -417,8 +460,8 @@ export function HomePage() {
                   <div className="text-xs text-gray-400 mt-1 uppercase font-semibold">Node SLA Uptime</div>
                 </div>
                 <div className="p-5 rounded-2xl bg-white/[0.03] border border-white/10 text-center">
-                  <div className="text-3xl font-extrabold text-white">₹300</div>
-                  <div className="text-xs text-gray-400 mt-1 uppercase font-semibold">Fixed Referral Bonus</div>
+                  <div className="text-3xl font-extrabold text-white">₹100–₹500</div>
+                  <div className="text-xs text-gray-400 mt-1 uppercase font-semibold">Tiered Referral Rewards</div>
                 </div>
                 <div className="p-5 rounded-2xl bg-white/[0.03] border border-white/10 text-center">
                   <div className="text-3xl font-extrabold text-purple-300">24/7</div>

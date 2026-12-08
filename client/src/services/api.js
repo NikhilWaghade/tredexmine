@@ -101,7 +101,7 @@ api.interceptors.response.use(
         const refreshResponse = await axios.post(
           refreshUrl,
           storedRefreshToken ? { refreshToken: storedRefreshToken } : {},
-          { withCredentials: true }
+          { withCredentials: true, timeout: 15000 }
         );
 
         if (refreshResponse.data?.success && refreshResponse.data?.data?.accessToken) {

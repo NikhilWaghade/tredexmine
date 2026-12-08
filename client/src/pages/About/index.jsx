@@ -142,7 +142,7 @@ export function AboutPage() {
     {
       num: '02',
       title: 'Tier-4 Redundant Infrastructure',
-      desc: 'Dual-grid power feeds, backup generators, and automatic failovers guarantee continuous node computation.',
+      desc: 'Dual-grid power feeds, backup generators, and automatic failovers support continuous node computation.',
     },
     {
       num: '03',
@@ -413,7 +413,7 @@ export function AboutPage() {
                 Interested in Technical Inquiries?
               </h3>
               <p className="text-gray-300 text-sm">
-                Have questions about our compute facilities, security protocols, or future milestone releases?
+                Have questions about our compute facilities, security protocols, or platform operations?
                 Connect with our team today.
               </p>
             </div>

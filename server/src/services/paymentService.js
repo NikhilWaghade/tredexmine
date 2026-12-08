@@ -6,7 +6,11 @@ import { Payment } from '../models/Payment.js';
 import { Deposit } from '../models/Deposit.js';
 import { Transaction } from '../models/Transaction.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
-import { processDepositCredit, reconcileDepositRecord } from './walletService.js';
+import {
+  processDepositCredit,
+  reconcileDepositRecord,
+  isTestDepositRecord,
+} from './walletService.js';
 import { dispatchQuarantineAlert } from '../utils/financialAlertService.js';
 import { calculateDailyEarning } from '../utils/planCalculations.js';
 import {
@@ -16,9 +20,130 @@ import {
 import {
   getRazorpayInstance,
   isRazorpayConfigured,
+  getRazorpayKeyMode,
+  isRazorpayTestMode,
   verifyPaymentSignature,
   verifyWebhookSignature,
 } from '../config/razorpay.js';
+import {
+  resolveDeploymentEnv,
+  isFinancialOperationsEnabled,
+} from '../config/validateEnv.js';
+import {
+  classifyFinancialRecordProvenance,
+  FINANCIAL_PROVENANCE,
+} from '../config/financialProvenance.js';
+
+/**
+ * Identify whether a Payment record carries test, simulation, or staging provenance.
+ */
+export const isTestPaymentRecord = (record) => {
+  if (!record) return false;
+  const provenance = classifyFinancialRecordProvenance(record, { kind: 'payment' });
+  if (
+    provenance === FINANCIAL_PROVENANCE.MOCK ||
+    provenance === FINANCIAL_PROVENANCE.STAGING ||
+    provenance === FINANCIAL_PROVENANCE.VERIFIED_SANDBOX
+  ) {
+    return true;
+  }
+  const notesEnv = String(record?.metadata?.notes?.environment || '').trim().toLowerCase();
+  return Boolean(
+    record.isTest === true ||
+      record.gateway === 'dev_simulation' ||
+      record.gatewayMode === 'test' ||
+      record.gatewayMode === 'dev_simulation' ||
+      record.environment === 'staging' ||
+      record.metadata?.isDevSimulation === true ||
+      record.metadata?.isRazorpayTestMode === true ||
+      record.metadata?.gatewayMode === 'test' ||
+      record.metadata?.appEnv === 'staging' ||
+      notesEnv === 'development' ||
+      notesEnv === 'test'
+  );
+};
+
+/**
+ * Enforce environment boundary for plan Payment records before activation or verification.
+ */
+const assertPaymentRecordEnvironmentCompatible = (record) => {
+  if (!record) return;
+  const { nodeEnv, isProduction, isStaging, razorpayTestModeAllowed } =
+    resolveDeploymentEnv(process.env);
+  const provenance = classifyFinancialRecordProvenance(record, { kind: 'payment' });
+
+  if (
+    nodeEnv === 'production' &&
+    (provenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+      provenance === FINANCIAL_PROVENANCE.AMBIGUOUS)
+  ) {
+    const error = new Error(
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+        ? 'Payment record contains contradictory environment provenance and cannot be processed'
+        : 'Payment record lacks verified environment provenance and cannot be processed'
+    );
+    error.statusCode = 403;
+    error.code =
+      provenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+        ? 'ERR_PROVENANCE_CONTRADICTORY'
+        : 'ERR_PROVENANCE_AMBIGUOUS';
+    throw error;
+  }
+
+  if (
+    isStaging &&
+    (provenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+      record.gatewayMode === 'live' ||
+      record.environment === 'production')
+  ) {
+    const error = new Error('Live payment records cannot be processed in staging');
+    error.statusCode = 403;
+    error.code = 'ERR_STAGING_LIVE_RECORD_BLOCKED';
+    throw error;
+  }
+
+  const isTestRecord = isTestPaymentRecord(record);
+  if (!isTestRecord) return;
+
+  if (
+    (record.gateway === 'dev_simulation' ||
+      record.metadata?.isDevSimulation === true ||
+      provenance === FINANCIAL_PROVENANCE.MOCK) &&
+    nodeEnv === 'production'
+  ) {
+    const error = new Error('Development simulated payments are blocked in production and staging');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  if (isProduction) {
+    const error = new Error('Test or simulated payments cannot be activated in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+
+  if (isStaging) {
+    const isGenuineStagingRazorpay =
+      razorpayTestModeAllowed &&
+      isRazorpayTestMode(process.env) &&
+      (!record.gateway || record.gateway === 'razorpay') &&
+      record.gatewayMode !== 'live' &&
+      record.environment !== 'production' &&
+      provenance !== FINANCIAL_PROVENANCE.MOCK &&
+      provenance !== FINANCIAL_PROVENANCE.CONTRADICTORY;
+
+    if (!isGenuineStagingRazorpay) {
+      const error = new Error(
+        'Test or simulated payments are not authorized in this staging deployment'
+      );
+      error.statusCode = 403;
+      error.code = 'ERR_PRODUCTION_BLOCKED';
+      throw error;
+    }
+  }
+};
 
 /**
  * Payment Service - Secure Server-Side Razorpay UPI Integration
@@ -33,10 +158,38 @@ import {
  * @returns {Promise<Object>} Gateway order details and public configuration
  */
 export const createPaymentOrder = async (userId, planId) => {
-  // 1. Enforce gateway configuration gating before any processing or DB mutations
+  // 0. Fail-closed global financial operations gate before any gateway/DB side effects
+  if (!isFinancialOperationsEnabled()) {
+    const error = new Error(
+      'Financial operations are currently paused pending operational activation.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_FINANCIAL_OPERATIONS_DISABLED';
+    throw error;
+  }
+
+  // 1. Enforce gateway configuration gating and environment-key isolation before any DB mutations
   if (!isRazorpayConfigured()) {
     const error = new Error('Payment gateway is currently unconfigured or disabled');
     error.statusCode = 503;
+    throw error;
+  }
+
+  const { appEnv, isProduction, isStaging, razorpayTestModeAllowed } =
+    resolveDeploymentEnv(process.env);
+  const razorpayKeyMode = getRazorpayKeyMode(process.env);
+  if (isProduction && razorpayKeyMode === 'test') {
+    const error = new Error('Razorpay Test Mode credentials are not permitted in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+  if (isStaging && (!razorpayTestModeAllowed || razorpayKeyMode !== 'test')) {
+    const error = new Error(
+      'Staging plan payments require RAZORPAY_TEST_MODE_ALLOWED=true and valid rzp_test_ credentials'
+    );
+    error.statusCode = 403;
+    error.code = 'ERR_STAGING_TEST_MODE_REQUIRED';
     throw error;
   }
 
@@ -99,7 +252,17 @@ export const createPaymentOrder = async (userId, planId) => {
     receipt,
     status: 'created',
     paymentMethod: 'upi',
+    isTest: razorpayKeyMode === 'test',
+    ...(razorpayKeyMode === 'test' || razorpayKeyMode === 'live'
+      ? { gatewayMode: razorpayKeyMode }
+      : {}),
+    environment: appEnv,
     metadata: {
+      appEnv,
+      ...(razorpayKeyMode === 'test' || razorpayKeyMode === 'live'
+        ? { gatewayMode: razorpayKeyMode }
+        : {}),
+      isRazorpayTestMode: razorpayKeyMode === 'test',
       notes: {
         userId: userId.toString(),
         planId: plan._id.toString(),
@@ -157,6 +320,8 @@ export const verifyPayment = async (userId, { orderId, paymentId, signature }) =
     throw error;
   }
 
+  assertPaymentRecordEnvironmentCompatible(payment);
+
   // 4. Idempotency safeguard: if plan is already activated, return immediately without duplicate provisioning
   if (payment.userPlan) {
     const existingUserPlan = await UserPlan.findById(payment.userPlan);
@@ -205,6 +370,8 @@ export const verifyPayment = async (userId, { orderId, paymentId, signature }) =
 export const activatePlanForPayment = async (payment, paymentId, signature = '', options = {}) => {
   const session = options.session || null;
   const sessionOpt = session ? { session } : {};
+
+  assertPaymentRecordEnvironmentCompatible(payment);
 
   // Check if plan has already been activated
   if (payment.userPlan) {
@@ -276,6 +443,8 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
         endDate,
         status: 'active',
         idempotencyKey,
+        ...(isTestPaymentRecord(payment) ? { isTest: true } : {}),
+        ...(payment.environment ? { environment: payment.environment } : {}),
       };
       if (session) {
         const created = await UserPlan.create([planPayload], { session });
@@ -616,6 +785,62 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
     }
 
     if (kind === 'payment') {
+      const {
+        nodeEnv: whNodeEnv,
+        isProduction: whIsProd,
+        isStaging: whIsStaging,
+        razorpayTestModeAllowed: whTestAllowed,
+      } = resolveDeploymentEnv(process.env);
+      const paymentProvenance = classifyFinancialRecordProvenance(record, { kind: 'payment' });
+      if (
+        whNodeEnv === 'production' &&
+        (paymentProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+          paymentProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS)
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory:
+            paymentProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+              ? 'PROVENANCE_CONTRADICTORY'
+              : 'PROVENANCE_AMBIGUOUS',
+          reason: 'Payment record lacks verified environment provenance for webhook processing',
+          markFailed: false,
+        });
+      }
+      if (
+        whIsStaging &&
+        (paymentProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+          record.gatewayMode === 'live' ||
+          record.environment === 'production')
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory: 'STAGING_LIVE_RECORD_BLOCKED',
+          reason: 'Live payment records cannot be processed by staging webhooks',
+          markFailed: false,
+        });
+      }
+      if (isTestPaymentRecord(record)) {
+        const isDevSimBlocked =
+          (record.gateway === 'dev_simulation' ||
+            record.metadata?.isDevSimulation === true ||
+            paymentProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          whNodeEnv === 'production';
+        const isStagingRazorpayValid =
+          whIsStaging &&
+          whTestAllowed &&
+          isRazorpayTestMode(process.env) &&
+          record.gateway === 'razorpay' &&
+          !isDevSimBlocked;
+        if (whIsProd || isDevSimBlocked || (whIsStaging && !isStagingRazorpayValid)) {
+          return rejectWebhookRecord({
+            record,
+            errorCategory: 'PRODUCTION_TEST_BLOCKED',
+            reason: 'Test or simulated payments cannot be activated in this environment',
+            markFailed: false,
+          });
+        }
+      }
       if (record.gateway && String(record.gateway).toLowerCase() !== String(provider).toLowerCase()) {
         return rejectWebhookRecord({
           record,
@@ -624,6 +849,28 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
         });
       }
     } else if (kind === 'deposit') {
+      const {
+        nodeEnv: whNodeEnv,
+        isProduction: whIsProd,
+        isStaging: whIsStaging,
+        razorpayTestModeAllowed: whTestAllowed,
+      } = resolveDeploymentEnv(process.env);
+      const depositProvenance = classifyFinancialRecordProvenance(record, { kind: 'deposit' });
+      if (
+        whNodeEnv === 'production' &&
+        (depositProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY ||
+          depositProvenance === FINANCIAL_PROVENANCE.AMBIGUOUS)
+      ) {
+        return rejectWebhookRecord({
+          record,
+          errorCategory:
+            depositProvenance === FINANCIAL_PROVENANCE.CONTRADICTORY
+              ? 'PROVENANCE_CONTRADICTORY'
+              : 'PROVENANCE_AMBIGUOUS',
+          reason: 'Deposit record lacks verified environment provenance for webhook processing',
+          markFailed: false,
+        });
+      }
       if (
         record.provider === 'bank_transfer' ||
         ['PENDING_VERIFICATION', 'ON_HOLD', 'REJECTED'].includes(record.status)
@@ -635,13 +882,37 @@ export const handleWebhookEvent = async (rawBody, signature, event, options = {}
           markFailed: false,
         });
       }
-      if ((record.isTest === true || record.provider === 'mock') && process.env.NODE_ENV === 'production') {
+      if (
+        whIsStaging &&
+        (depositProvenance === FINANCIAL_PROVENANCE.VERIFIED_LIVE ||
+          record.gatewayMode === 'live' ||
+          record.environment === 'production')
+      ) {
         return rejectWebhookRecord({
           record,
-          errorCategory: 'PRODUCTION_TEST_BLOCKED',
-          reason: 'Test or mock deposits cannot be credited in production',
+          errorCategory: 'STAGING_LIVE_RECORD_BLOCKED',
+          reason: 'Live deposit records cannot be processed by staging webhooks',
           markFailed: false,
         });
+      }
+      if (isTestDepositRecord(record)) {
+        const isMockInProdOrStaging =
+          (record.provider === 'mock' || depositProvenance === FINANCIAL_PROVENANCE.MOCK) &&
+          whNodeEnv === 'production';
+        const isStagingRazorpayValid =
+          whIsStaging &&
+          whTestAllowed &&
+          isRazorpayTestMode(process.env) &&
+          record.provider === 'razorpay' &&
+          !isMockInProdOrStaging;
+        if (whIsProd || isMockInProdOrStaging || (whIsStaging && !isStagingRazorpayValid)) {
+          return rejectWebhookRecord({
+            record,
+            errorCategory: 'PRODUCTION_TEST_BLOCKED',
+            reason: 'Test or mock deposits cannot be credited in production',
+            markFailed: false,
+          });
+        }
       }
       if (
         record.provider &&
@@ -1119,9 +1390,15 @@ export const getPaymentStatus = async (orderId, userId) => {
  * @returns {Object} Public configuration
  */
 export const getPaymentConfig = () => {
-  const isConfigured = isRazorpayConfigured();
+  const financialOperationsEnabled = isFinancialOperationsEnabled();
+  const isConfigured = financialOperationsEnabled && isRazorpayConfigured();
   return {
     isConfigured,
+    financialOperationsEnabled,
+    unavailableReason: financialOperationsEnabled ? null : 'FINANCIAL_OPERATIONS_DISABLED',
+    unavailableMessage: financialOperationsEnabled
+      ? null
+      : 'Financial operations are currently paused pending operational activation.',
     keyId: isConfigured && process.env.RAZORPAY_KEY_ID ? String(process.env.RAZORPAY_KEY_ID).trim() : '',
     currency: 'INR',
     isSandbox: Boolean(
@@ -1296,4 +1573,5 @@ export default {
   getPaymentStatus,
   getPaymentConfig,
   simulatePlanPurchaseDev,
+  isTestPaymentRecord,
 };

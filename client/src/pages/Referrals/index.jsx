@@ -236,7 +236,7 @@ export function ReferralsPage() {
                 <span className="text-purple-400 font-bold">•</span>
                 Rewards are calculated authoritatively and credited to your wallet balance immediately upon payment verification.
               </span>
-              <span className="text-purple-400 font-medium">100% Guaranteed & Ledger Protected</span>
+              <span className="text-purple-400 font-medium">Verified & Ledger Protected</span>
             </div>
           </div>
         </div>

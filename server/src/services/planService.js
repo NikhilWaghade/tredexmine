@@ -5,6 +5,7 @@ import { Wallet } from '../models/Wallet.js';
 import { Transaction } from '../models/Transaction.js';
 import { getWalletByUserId } from './walletService.js';
 import { calculateDailyEarning } from '../utils/planCalculations.js';
+import { resolveDeploymentEnv, isFinancialOperationsEnabled } from '../config/validateEnv.js';
 
 /**
  * Get all active plans sorted by sortOrder and createdAt
@@ -132,8 +133,31 @@ export const purchasePlan = async (userId, planId, options = {}) => {
     };
   }
 
-  // 6. Ensure user's wallet exists and check balance
+  // 5b. Fail-closed global financial operations gate for NEW plan purchases
+  if (!isFinancialOperationsEnabled()) {
+    const error = new Error(
+      'Financial operations are currently paused pending operational activation.'
+    );
+    error.statusCode = 503;
+    error.code = 'ERR_FINANCIAL_OPERATIONS_DISABLED';
+    throw error;
+  }
+
+  // 6. Ensure user's wallet exists, verify environment isolation, and check balance
+  const { isProduction, isStaging, appEnv } = resolveDeploymentEnv(process.env);
   const wallet = await getWalletByUserId(userId);
+  if (isProduction && (wallet?.isTest === true || wallet?.environment === 'staging')) {
+    const error = new Error('Staging or test wallets cannot purchase plans in production');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
+  if (isStaging && (wallet?.isTest !== true || wallet?.environment === 'production')) {
+    const error = new Error('Live wallets cannot purchase plans in staging');
+    error.statusCode = 403;
+    error.code = 'ERR_PRODUCTION_BLOCKED';
+    throw error;
+  }
   if (wallet.balance < plan.price) {
     const error = new Error('Insufficient wallet balance');
     error.statusCode = 400;
@@ -258,6 +282,8 @@ export const purchasePlan = async (userId, planId, options = {}) => {
       endDate,
       status: 'active',
       idempotencyKey: trimmedKey,
+      ...(wallet?.isTest === true ? { isTest: true } : wallet?.isTest === false ? { isTest: false } : {}),
+      ...(isStaging || isProduction ? { environment: appEnv } : {}),
     };
 
     if (transactionStarted && session) {
@@ -288,6 +314,8 @@ export const purchasePlan = async (userId, planId, options = {}) => {
       reference: userPlanRef,
       balanceBefore,
       balanceAfter,
+      ...(wallet?.isTest === true ? { isTest: true } : wallet?.isTest === false ? { isTest: false } : {}),
+      ...(isStaging || isProduction ? { environment: appEnv } : {}),
     };
 
     if (transactionStarted && session) {

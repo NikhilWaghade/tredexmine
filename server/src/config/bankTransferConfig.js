@@ -12,6 +12,8 @@
  *   IFSC codes, or UPI IDs are ever exposed).
  */
 
+import { isFinancialOperationsEnabled } from './validateEnv.js';
+
 const PLACEHOLDER_VALUE_RE = /^(placeholder|dummy|test_only_invalid|change_me|your_)/i;
 
 const sanitizeEnvString = (val) => {
@@ -59,14 +61,22 @@ export const getBankTransferConfig = () => {
     accountHolderName && bankName && accountNumber && ifscCode
   );
 
+  const financialOperationsEnabled = isFinancialOperationsEnabled();
+
   // Deposit fails safely if global switch, deposit flag, or required bank configuration is missing
-  const depositActive = bankTransferEnabled && bankDepositFlag && hasValidBankConfiguration;
-  const withdrawalActive = bankTransferEnabled && manualWithdrawalFlag;
+  const depositActive =
+    financialOperationsEnabled && bankTransferEnabled && bankDepositFlag && hasValidBankConfiguration;
+  const withdrawalActive =
+    financialOperationsEnabled && bankTransferEnabled && manualWithdrawalFlag;
 
   let unavailableReason = null;
   let unavailableMessage = null;
 
-  if (!bankTransferEnabled) {
+  if (!financialOperationsEnabled) {
+    unavailableReason = 'FINANCIAL_OPERATIONS_DISABLED';
+    unavailableMessage =
+      'Financial operations are currently paused pending operational activation.';
+  } else if (!bankTransferEnabled) {
     unavailableReason = 'GLOBAL_DISABLED';
     unavailableMessage = 'Bank transfer deposits are currently disabled on the server.';
   } else if (!bankDepositFlag) {
@@ -98,6 +108,7 @@ export const getBankTransferConfig = () => {
   return {
     isProd,
     isTestMode,
+    financialOperationsEnabled,
     bankTransferEnabled,
     bankDepositEnabled: depositActive,
     manualWithdrawalEnabled: withdrawalActive,

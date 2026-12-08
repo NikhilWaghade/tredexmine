@@ -86,6 +86,21 @@ const paymentSchema = new mongoose.Schema(
     activatedAt: {
       type: Date,
     },
+    isTest: {
+      type: Boolean,
+    },
+    gatewayMode: {
+      type: String,
+      enum: {
+        values: ['live', 'test', 'dev_simulation'],
+        message: 'gatewayMode must be live, test, or dev_simulation',
+      },
+      trim: true,
+    },
+    environment: {
+      type: String,
+      trim: true,
+    },
   },
   {
     timestamps: true,

@@ -86,6 +86,13 @@ const userPlanSchema = new mongoose.Schema(
       sparse: true,
       index: true,
     },
+    isTest: {
+      type: Boolean,
+    },
+    environment: {
+      type: String,
+      trim: true,
+    },
   },
   {
     timestamps: true,
