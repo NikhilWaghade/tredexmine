@@ -4,6 +4,7 @@ import { Plan } from '../models/Plan.js';
 import { UserPlan } from '../models/UserPlan.js';
 import { Payment } from '../models/Payment.js';
 import { Deposit } from '../models/Deposit.js';
+import { GatewayPaymentClaim, claimGatewayPaymentId } from '../models/GatewayPaymentClaim.js';
 import { Transaction } from '../models/Transaction.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
 import { ReferralReward } from '../models/ReferralReward.js';
@@ -15,6 +16,7 @@ import {
   safeUpdateDepositMetadata,
   persistAuditLog,
 } from './walletService.js';
+import { isTransactionSupported } from './planService.js';
 import { dispatchQuarantineAlert } from '../utils/financialAlertService.js';
 import { calculateDailyEarning } from '../utils/planCalculations.js';
 import {
@@ -529,7 +531,88 @@ export const verifyPayment = async (userId, { orderId, paymentId, signature }) =
     });
   }
 
-  // 6. Activate the plan atomically
+  // 6. Activate the plan atomically (wrapped in ACID transaction when Replica Set / Sharded cluster is active)
+  const useTx = isTransactionSupported();
+  let session = null;
+  let committed = false;
+
+  if (useTx) {
+    try {
+      session = await mongoose.startSession();
+      session.startTransaction();
+      const result = await activatePlanForPayment(payment, paymentId, signature, { session });
+      await session.commitTransaction();
+      committed = true;
+      return result;
+    } catch (txErr) {
+      if (!committed && session) {
+        try {
+          await session.abortTransaction();
+        } catch (_) {}
+      }
+      if (session) {
+        try {
+          await session.endSession();
+        } catch (_) {}
+        session = null;
+      }
+
+      // Handle concurrent same-order callback race vs genuine cross-entity duplicate
+      const isTxRace =
+        txErr?.isGatewayClaimConflict ||
+        txErr?.code === 'ERR_CONCURRENT_PAYMENT_CLAIM' ||
+        txErr?.code === 112 ||
+        txErr?.codeName === 'WriteConflict';
+      if (isTxRace) {
+        for (let attempt = 0; attempt < 15; attempt++) {
+          await new Promise((r) => setTimeout(r, 40));
+          const latestClaim = await GatewayPaymentClaim.findOne({ paymentId: String(paymentId).trim() }).catch(
+            () => null
+          );
+          if (
+            latestClaim &&
+            (latestClaim.entityType !== 'payment' || String(latestClaim.entityId) !== String(payment._id))
+          ) {
+            const dupErr = new Error(
+              `Duplicate payment ID ${paymentId}: already claimed by another ${latestClaim.entityType}`
+            );
+            dupErr.statusCode = 409;
+            dupErr.code = 'ERR_DUPLICATE_PAYMENT_ID';
+            throw dupErr;
+          }
+          const latestPayment = await Payment.findById(payment._id).catch(() => null);
+          if (latestPayment?.userPlan) {
+            const existingUserPlan = await UserPlan.findById(latestPayment.userPlan).catch(() => null);
+            return {
+              success: true,
+              isAlreadyActivated: true,
+              message: 'Plan has already been activated for this payment',
+              userPlan: existingUserPlan,
+              payment: {
+                orderId: latestPayment.orderId,
+                paymentId: latestPayment.paymentId,
+                status: latestPayment.status,
+              },
+            };
+          }
+        }
+        const conflictOut = new Error(
+          `Duplicate payment ID ${paymentId}: already claimed by another financial transaction`
+        );
+        conflictOut.statusCode = 409;
+        conflictOut.code = 'ERR_DUPLICATE_PAYMENT_ID';
+        throw conflictOut;
+      }
+      throw txErr;
+    } finally {
+      if (session) {
+        try {
+          await session.endSession();
+        } catch (_) {}
+      }
+    }
+  }
+
   return activatePlanForPayment(payment, paymentId, signature);
 };
 
@@ -575,6 +658,22 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
     }
   }
 
+  // Check cross-order/cross-deposit paymentId collisions atomically BEFORE creating UserPlan
+  const nextPaymentId = paymentId
+    ? String(paymentId).trim()
+    : payment.paymentId
+      ? String(payment.paymentId).trim()
+      : '';
+  if (nextPaymentId) {
+    await assertUniquePaymentIdAcrossEntities(nextPaymentId, payment._id);
+    await claimGatewayPaymentId({
+      paymentId: nextPaymentId,
+      entityType: 'payment',
+      entityId: payment._id,
+      session,
+    });
+  }
+
   // Calculate subscription timeframe
   const startDate = new Date();
   const durationMs = plan.durationDays * 24 * 60 * 60 * 1000;
@@ -589,14 +688,14 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
 
   if (!userPlan) {
     try {
-      const dailySnapshot = calculateDailyEarning(plan.price, plan.dailyRoiRate);
+      const dailySnapshot = calculateDailyEarning(plan.price, plan.dailyRoiRate, plan.dailyAmountPaise);
       const planPayload = {
         user: payment.user,
         plan: plan._id,
         planName: plan.name,
         price: plan.price,
         durationDays: plan.durationDays,
-        dailyRoiRate: plan.dailyRoiRate,
+        dailyRoiRate: dailySnapshot.approvedDailyRate,
         eligiblePrincipal: dailySnapshot.eligiblePrincipal,
         dailyEarningAmount: dailySnapshot.dailyAmount,
         dailyEarningPaise: dailySnapshot.dailyAmountPaise,
@@ -635,12 +734,6 @@ export const activatePlanForPayment = async (payment, paymentId, signature = '',
         throw createErr;
       }
     }
-  }
-
-  // Check cross-order/cross-deposit paymentId collisions before assigning
-  const nextPaymentId = paymentId ? String(paymentId).trim() : payment.paymentId ? String(payment.paymentId).trim() : '';
-  if (nextPaymentId) {
-    await assertUniquePaymentIdAcrossEntities(nextPaymentId, payment._id);
   }
 
   // Update payment record with captured status and linked UserPlan
@@ -2272,15 +2365,49 @@ export const getPaymentStatus = async (orderId, userId) => {
  * @returns {Object} Public configuration
  */
 export const getPaymentConfig = () => {
-  const financialOperationsEnabled = isFinancialOperationsEnabled();
-  const isConfigured = financialOperationsEnabled && isRazorpayConfigured();
+  const integrityIndexesReady = isIntegrityIndexesReady();
+  const financialOperationsFlagEnabled = isFinancialOperationsEnabled();
+  const financialOperationsEnabled = financialOperationsFlagEnabled && integrityIndexesReady;
+
+  const { isProduction, isStaging, razorpayTestModeAllowed } = resolveDeploymentEnv(process.env);
+  const razorpayKeyMode = getRazorpayKeyMode(process.env);
+  const credentialsPresent = isRazorpayConfigured();
+  const keyModeCompatible = isProduction
+    ? razorpayKeyMode === 'live'
+    : isStaging
+      ? razorpayTestModeAllowed && razorpayKeyMode === 'test'
+      : credentialsPresent;
+
+  const gatewayAvailable = financialOperationsEnabled && credentialsPresent && keyModeCompatible;
+  const walletAvailable = financialOperationsEnabled;
+  const isConfigured = gatewayAvailable;
+
+  let unavailableReason = null;
+  let unavailableMessage = null;
+  if (!integrityIndexesReady) {
+    unavailableReason = 'INTEGRITY_INDEXES_MISSING';
+    unavailableMessage = 'Payments are temporarily unavailable. Please try again later or contact support.';
+  } else if (!financialOperationsFlagEnabled) {
+    unavailableReason = 'FINANCIAL_OPERATIONS_DISABLED';
+    unavailableMessage = 'Financial operations are currently paused pending operational activation.';
+  } else if (!credentialsPresent) {
+    unavailableReason = 'GATEWAY_UNCONFIGURED';
+    unavailableMessage = 'Online UPI gateway is temporarily unavailable.';
+  } else if (!keyModeCompatible) {
+    unavailableReason = 'GATEWAY_MODE_MISMATCH';
+    unavailableMessage = 'Online UPI gateway configuration is unavailable for this deployment environment.';
+  }
+
   return {
     isConfigured,
+    gatewayAvailable,
+    walletAvailable,
     financialOperationsEnabled,
-    unavailableReason: financialOperationsEnabled ? null : 'FINANCIAL_OPERATIONS_DISABLED',
-    unavailableMessage: financialOperationsEnabled
-      ? null
-      : 'Financial operations are currently paused pending operational activation.',
+    financialOperationsFlagEnabled,
+    integrityIndexesReady,
+    razorpayConfigured: credentialsPresent,
+    unavailableReason,
+    unavailableMessage,
     keyId: isConfigured && process.env.RAZORPAY_KEY_ID ? String(process.env.RAZORPAY_KEY_ID).trim() : '',
     currency: 'INR',
     isSandbox: Boolean(

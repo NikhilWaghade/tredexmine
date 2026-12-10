@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Card } from '../../components/common';
+import { calculatePlanMetrics } from '../../utils/planCalculations';
 
 export function ActivePlansSection({ userPlans = [], isLoading = false, onRefresh }) {
   const [referenceTime] = useState(() => Date.now());
@@ -119,22 +120,25 @@ export function ActivePlansSection({ userPlans = [], isLoading = false, onRefres
                     <span className="text-gray-400">Remaining:</span>
                     <span className="text-emerald-400 font-semibold">{daysRemaining} Days</span>
                   </div>
-                  {up.dailyRoiRate > 0 && (
-                    <>
-                      <div className="flex justify-between">
-                        <span className="text-gray-400">Approved Daily Rate:</span>
-                        <span className="text-purple-300 font-semibold">
-                          +{(up.dailyRoiRate * 100).toFixed(2)}% / day
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-gray-400">Daily Earning:</span>
-                        <span className="text-emerald-400 font-semibold">
-                          ₹{Number(up.dailyEarningAmount ?? up.dailyEarning ?? (Number(up.price || 0) * Number(up.dailyRoiRate || 0))).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / day
-                        </span>
-                      </div>
-                    </>
-                  )}
+                  {(up.dailyRoiRate > 0 || up.dailyEarningPaise > 0) && (() => {
+                    const snapMetrics = calculatePlanMetrics(up);
+                    return (
+                      <>
+                        <div className="flex justify-between">
+                          <span className="text-gray-400">Approved Daily Rate:</span>
+                          <span className="text-purple-300 font-semibold">
+                            +{snapMetrics.dailyPercentageDisplay}% / day
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-gray-400">Daily Earning:</span>
+                          <span className="text-emerald-400 font-semibold">
+                            ₹{Number(up.dailyEarningAmount ?? up.dailyEarning ?? snapMetrics.dailyAmount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / day
+                          </span>
+                        </div>
+                      </>
+                    );
+                  })()}
                   <div className="flex justify-between">
                     <span className="text-gray-400">Earned to Date:</span>
                     <span className="text-emerald-300 font-semibold">

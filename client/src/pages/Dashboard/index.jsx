@@ -4,6 +4,7 @@ import { useAuth } from '../../context';
 import { dashboardService, planService, walletService } from '../../services';
 import { Container, Button, Card } from '../../components/common';
 import { ROUTES } from '../../constants';
+import { calculatePlanMetrics, formatDailyPercentageDisplay } from '../../utils/planCalculations';
 
 // Pure date formatting helpers
 function formatDate(dateString) {
@@ -127,10 +128,16 @@ export function DashboardPage() {
         activePlansList = rawPlans.map((p) => {
           const endMs = p.endDate ? new Date(p.endDate).getTime() : nowMs;
           const calcRemaining = Math.max(0, Math.ceil((endMs - nowMs) / (1000 * 60 * 60 * 24)));
-          const dailyRoi = Number(p.dailyRoiRate || 0);
+          const planMetrics = calculatePlanMetrics(
+            p.price,
+            p.durationDays || 30,
+            p.dailyRoiRate || 0,
+            p.dailyEarningPaise ?? p.planTermSnapshot?.dailyEarningPaise
+          );
+          const dailyRoi = Number(p.dailyRoiRate ?? planMetrics.approvedDailyRate ?? 0);
           const dailyEarning = p.dailyEarningAmount != null
             ? Number(p.dailyEarningAmount)
-            : (p.dailyEarning != null ? Number(p.dailyEarning) : (p.price && dailyRoi ? Math.round(Math.round(Number(p.price) * 100) * dailyRoi) / 100 : 0));
+            : (p.dailyEarning != null ? Number(p.dailyEarning) : planMetrics.dailyAmount);
           const durationDays = p.durationDays || 30;
           const verifiedTotal = Number(p.cumulativeEarning ?? p.totalVerifiedEarning ?? 0);
 
@@ -148,6 +155,8 @@ export function DashboardPage() {
             dailyRoiRate: dailyRoi,
             dailyEarning,
             dailyEarningAmount: dailyEarning,
+            dailyEarningPaise: p.dailyEarningPaise ?? planMetrics.dailyAmountPaise,
+            dailyPercentageDisplay: p.dailyPercentageDisplay ?? planMetrics.dailyPercentageDisplay,
             hashRate: p.hashRate || 'Standard',
             features: p.features || [],
             startDate: p.startDate,
@@ -735,7 +744,9 @@ export function DashboardPage() {
               {displayedPlans.map((p) => {
                 const remaining = p.remainingDays ?? 0;
                 const dailyEarningCalc = Number(p.dailyEarningAmount ?? p.dailyEarning ?? 0);
-                const dailyPercent = p.dailyRoiRate != null ? (Number(p.dailyRoiRate) * 100).toFixed(2) : '0.00';
+                const dailyPercent =
+                  p.dailyPercentageDisplay ??
+                  formatDailyPercentageDisplay(Number(p.dailyRoiRate || 0) * 100);
                 const cumulativeEarned = Number(p.cumulativeEarning ?? p.totalVerifiedEarning ?? 0);
                 return (
                   <div
@@ -780,7 +791,7 @@ export function DashboardPage() {
                         <div>
                           <span className="text-gray-400 block text-[11px]">Daily Earning Amount</span>
                           <span className="text-emerald-400 font-bold text-sm">
-                            {formatINR(dailyEarningCalc)} <span className="text-[10px] font-normal text-gray-400">({dailyPercent}%/day)</span>
+                            {formatINR(dailyEarningCalc)} / day <span className="text-[10px] font-normal text-gray-400">(+{dailyPercent}% / day)</span>
                           </span>
                         </div>
 

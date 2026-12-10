@@ -5,6 +5,7 @@ const ALLOWED_FIELDS = new Set([
   'price',
   'durationDays',
   'dailyRoiRate',
+  'dailyAmountPaise',
   'hashRate',
   'features',
   'isActive',
@@ -57,6 +58,7 @@ export const createPlanValidation = (req, res, next) => {
     price,
     durationDays,
     dailyRoiRate,
+    dailyAmountPaise,
     hashRate,
     features,
     isActive,
@@ -73,7 +75,7 @@ export const createPlanValidation = (req, res, next) => {
   // 5. Validate price
   if (price === undefined || price === null || price === '') {
     errors.push('Plan price is required');
-  } else if (typeof price !== 'number' || Number.isNaN(price)) {
+  } else if (typeof price !== 'number' || !Number.isFinite(price)) {
     errors.push('Plan price must be a valid number');
   } else if (price <= 0) {
     errors.push('Plan price must be greater than zero');
@@ -90,10 +92,19 @@ export const createPlanValidation = (req, res, next) => {
 
   // 7. Validate dailyRoiRate
   if (dailyRoiRate !== undefined && dailyRoiRate !== null && dailyRoiRate !== '') {
-    if (typeof dailyRoiRate !== 'number' || Number.isNaN(dailyRoiRate)) {
+    if (typeof dailyRoiRate !== 'number' || !Number.isFinite(dailyRoiRate)) {
       errors.push('Daily ROI rate must be a valid number');
     } else if (dailyRoiRate < 0) {
       errors.push('Daily ROI rate cannot be negative');
+    }
+  }
+
+  // 7b. Validate optional dailyAmountPaise
+  if (dailyAmountPaise !== undefined && dailyAmountPaise !== null && dailyAmountPaise !== '') {
+    if (typeof dailyAmountPaise !== 'number' || !Number.isInteger(dailyAmountPaise)) {
+      errors.push('Daily amount in paise must be an integer');
+    } else if (dailyAmountPaise < 0) {
+      errors.push('Daily amount in paise cannot be negative');
     }
   }
 
@@ -189,6 +200,7 @@ export const updatePlanValidation = (req, res, next) => {
     price,
     durationDays,
     dailyRoiRate,
+    dailyAmountPaise,
     hashRate,
     features,
     isActive,
@@ -212,7 +224,7 @@ export const updatePlanValidation = (req, res, next) => {
 
   // 5. Validate price if provided
   if (price !== undefined) {
-    if (typeof price !== 'number' || Number.isNaN(price)) {
+    if (typeof price !== 'number' || !Number.isFinite(price)) {
       errors.push('Plan price must be a valid number');
     } else if (price <= 0) {
       errors.push('Plan price must be greater than zero');
@@ -230,10 +242,19 @@ export const updatePlanValidation = (req, res, next) => {
 
   // 7. Validate dailyRoiRate if provided
   if (dailyRoiRate !== undefined && dailyRoiRate !== null && dailyRoiRate !== '') {
-    if (typeof dailyRoiRate !== 'number' || Number.isNaN(dailyRoiRate)) {
+    if (typeof dailyRoiRate !== 'number' || !Number.isFinite(dailyRoiRate)) {
       errors.push('Daily ROI rate must be a valid number');
     } else if (dailyRoiRate < 0) {
       errors.push('Daily ROI rate cannot be negative');
+    }
+  }
+
+  // 7b. Validate optional dailyAmountPaise
+  if (dailyAmountPaise !== undefined && dailyAmountPaise !== null && dailyAmountPaise !== '') {
+    if (typeof dailyAmountPaise !== 'number' || !Number.isInteger(dailyAmountPaise)) {
+      errors.push('Daily amount in paise must be an integer');
+    } else if (dailyAmountPaise < 0) {
+      errors.push('Daily amount in paise cannot be negative');
     }
   }
 

@@ -1,15 +1,19 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ROUTES } from '../../constants';
 import { Container, Button, Card, SectionHeader } from '../../components/common';
 import { planService } from '../../services';
 import { isRequestCanceled } from '../../services/readRequest';
 import { useAuth } from '../../context';
+import { PENDING_PLAN_CHECKOUT_STORAGE_KEY } from '../../utils/planCalculations';
 import { PlanCard } from '../Plans/PlanCard';
 import { PlanDetailsModal } from '../Plans/PlanDetailsModal';
 import { PurchaseConfirmationModal } from '../Plans/PurchaseConfirmationModal';
 
 export function HomePage() {
   const { isAuthenticated, openAuthModal, wallet, refreshWallet } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   // Plans state
   const [plans, setPlans] = useState([]);
@@ -77,6 +81,36 @@ export function HomePage() {
       }
     };
   }, [loadActivePlans]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search || '');
+    const resumePlanId = location.state?.resumePlanId || params.get('resumePlanId');
+    if (!resumePlanId || plansLoading || !isAuthenticated || plans.length === 0) {
+      return;
+    }
+    const matchedPlan = plans.find((p) => String(p._id) === String(resumePlanId));
+    if (!matchedPlan) return;
+
+    Promise.resolve().then(async () => {
+      await refreshWallet?.();
+      setSelectedPlanForPurchase(matchedPlan);
+      try {
+        sessionStorage.removeItem(PENDING_PLAN_CHECKOUT_STORAGE_KEY);
+      } catch {
+        // Ignore storage restrictions
+      }
+      navigate(location.pathname, { replace: true, state: null });
+    });
+  }, [
+    location.search,
+    location.state,
+    location.pathname,
+    plansLoading,
+    isAuthenticated,
+    plans,
+    refreshWallet,
+    navigate,
+  ]);
 
   const handlePurchaseClick = (plan) => {
     if (!isAuthenticated) {
@@ -191,7 +225,7 @@ export function HomePage() {
     },
     {
       q: 'How is the indicative daily earning calculated?',
-      a: 'Each plan uses its approved daily earning rate applied to the plan principal (for example, Starter at 1.00%/day = ₹3.00/day, scaling across higher tiers over a 30-day term). Actual earnings are posted only upon verified backend daily settlement and depend on node operational uptime.',
+      a: 'Each plan displays an indicative daily earning computed deterministically from its configured daily schedule and contract duration. When subscribed, those terms are locked in your contract snapshot and credited only upon verified backend daily settlement; yields depend on operational uptime and are not guaranteed.',
     },
     {
       q: 'How can I withdraw my earnings?',

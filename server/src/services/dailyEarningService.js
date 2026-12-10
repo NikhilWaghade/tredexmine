@@ -9,6 +9,7 @@ import { getWalletByUserId, persistAuditLog } from './walletService.js';
 import { isTransactionSupported } from './planService.js';
 import { calculateDailyEarning, toPaise, fromPaise } from '../utils/planCalculations.js';
 import { resolveDeploymentEnv, isSchedulerEnabled } from '../config/validateEnv.js';
+import { isIntegrityIndexesReady } from '../config/db.js';
 
 const DEFAULT_TIMEZONE = 'Asia/Kolkata';
 const DEFAULT_BATCH_SIZE = 100;
@@ -77,17 +78,15 @@ export const resolveSubscriptionEarningTerms = (subscription) => {
   );
 
   // Use stored integer paise snapshot when valid, else derive accurately in integer paise
-  if (
-    Number.isInteger(subscription.dailyEarningPaise) &&
-    subscription.dailyEarningPaise >= 0
-  ) {
+  const snapshotPaise = subscription.dailyEarningPaise ?? snapshot.dailyEarningPaise;
+  if (Number.isInteger(snapshotPaise) && snapshotPaise >= 0) {
     const principalPaise = Math.max(0, toPaise(principal));
     return {
       eligiblePrincipal: fromPaise(principalPaise),
       eligiblePrincipalPaise: principalPaise,
       approvedDailyRate: Number.isFinite(approvedDailyRate) && approvedDailyRate >= 0 ? approvedDailyRate : 0,
-      dailyAmountPaise: subscription.dailyEarningPaise,
-      dailyAmount: fromPaise(subscription.dailyEarningPaise),
+      dailyAmountPaise: snapshotPaise,
+      dailyAmount: fromPaise(snapshotPaise),
     };
   }
 
@@ -112,6 +111,20 @@ export const evaluateSubscriptionEligibility = (subscription, options = {}) => {
     return {
       eligible: false,
       reason: `subscription_${subscription?.status || 'missing'}`,
+      targetDate,
+    };
+  }
+
+  if (
+    subscription.quarantined === true ||
+    subscription.refundStatus === 'refunded' ||
+    ['failed', 'refunded', 'created', 'quarantined'].includes(
+      String(subscription.paymentStatus || '').toLowerCase()
+    )
+  ) {
+    return {
+      eligible: false,
+      reason: 'ineligible_payment_state',
       targetDate,
     };
   }
@@ -199,6 +212,15 @@ export const expireSubscriptionIfEnded = async (subscription, now = new Date()) 
  * @returns {Promise<Object>}
  */
 export const processDailyEarningForSubscription = async (subscription, options = {}) => {
+  if (!isIntegrityIndexesReady()) {
+    const err = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    err.statusCode = 503;
+    err.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw err;
+  }
+
   const now = options.now instanceof Date ? options.now : new Date(options.now || Date.now());
   const timeZone = options.timeZone || getConfiguredTimezone();
   const earningDate = options.earningDate || getBusinessDateString(now, timeZone);
@@ -762,6 +784,15 @@ export const getPostedDailyEarningsByUser = async (userId) => {
  * @returns {Promise<Object>} Batch summary
  */
 export const runDailyEarningsBatch = async (options = {}) => {
+  if (!isIntegrityIndexesReady()) {
+    const err = new Error(
+      'Financial operations are paused: required database integrity indexes are missing or misconfigured.'
+    );
+    err.statusCode = 503;
+    err.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw err;
+  }
+
   if (mongoose.connection?.readyState !== 1 && UserPlan.find === mongoose.Model.find) {
     return {
       earningDate: getBusinessDateString(options.now || new Date(), options.timeZone || getConfiguredTimezone()),

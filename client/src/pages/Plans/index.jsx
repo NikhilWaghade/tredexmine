@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { planService } from '../../services';
 import { isRequestCanceled } from '../../services/readRequest';
 import { useAuth } from '../../context';
 import { Container, Button, SectionHeader } from '../../components/common';
 import { ROUTES } from '../../constants';
+import { PENDING_PLAN_CHECKOUT_STORAGE_KEY } from '../../utils/planCalculations';
 import { PlanCard } from './PlanCard';
 import { PlanDetailsModal } from './PlanDetailsModal';
 import { PurchaseConfirmationModal } from './PurchaseConfirmationModal';
@@ -14,6 +15,8 @@ import { AdminCreatePlanModal } from './AdminCreatePlanModal';
 
 export function PlansPage() {
   const { user, wallet, isAuthenticated, openAuthModal, refreshWallet } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   // Plans catalog state
   const [plans, setPlans] = useState([]);
@@ -135,6 +138,37 @@ export function PlansPage() {
       isMounted = false;
     };
   }, [isAuthenticated]);
+
+  // Resume plan checkout automatically when returning from Add Money on Wallet page
+  useEffect(() => {
+    const params = new URLSearchParams(location.search || '');
+    const resumePlanId = location.state?.resumePlanId || params.get('resumePlanId');
+    if (!resumePlanId || plansLoading || !isAuthenticated || plans.length === 0) {
+      return;
+    }
+    const matchedPlan = plans.find((p) => String(p._id) === String(resumePlanId));
+    if (!matchedPlan) return;
+
+    Promise.resolve().then(async () => {
+      await refreshWallet?.();
+      setSelectedPlanForPurchase(matchedPlan);
+      try {
+        sessionStorage.removeItem(PENDING_PLAN_CHECKOUT_STORAGE_KEY);
+      } catch {
+        // Ignore storage restrictions
+      }
+      navigate(location.pathname, { replace: true, state: null });
+    });
+  }, [
+    location.search,
+    location.state,
+    location.pathname,
+    plansLoading,
+    isAuthenticated,
+    plans,
+    refreshWallet,
+    navigate,
+  ]);
 
   const displayedActivePlans = isAuthenticated ? activePlans : [];
 

@@ -262,14 +262,14 @@ export const purchasePlan = async (userId, planId, options = {}) => {
     const endDate = new Date(startDate.getTime() + durationMs);
 
     // 10. Create UserPlan record snapshot
-    const dailySnapshot = calculateDailyEarning(plan.price, plan.dailyRoiRate);
+    const dailySnapshot = calculateDailyEarning(plan.price, plan.dailyRoiRate, plan.dailyAmountPaise);
     const userPlanData = {
       user: userId,
       plan: plan._id,
       planName: plan.name,
       price: plan.price,
       durationDays: plan.durationDays,
-      dailyRoiRate: plan.dailyRoiRate,
+      dailyRoiRate: dailySnapshot.approvedDailyRate,
       eligiblePrincipal: dailySnapshot.eligiblePrincipal,
       dailyEarningAmount: dailySnapshot.dailyAmount,
       dailyEarningPaise: dailySnapshot.dailyAmountPaise,
@@ -456,11 +456,26 @@ export const createPlan = async (planData) => {
     price,
     durationDays,
     dailyRoiRate,
+    dailyAmountPaise,
     hashRate,
     features,
     isActive,
     sortOrder,
   } = planData;
+
+  const hasExplicitPaise =
+    dailyAmountPaise !== undefined && dailyAmountPaise !== null && Number.isInteger(dailyAmountPaise);
+  const effectiveDailyRate =
+    hasExplicitPaise && Number(price) > 0
+      ? dailyAmountPaise / Math.round(Number(price) * 100)
+      : dailyRoiRate !== undefined
+        ? dailyRoiRate
+        : 0;
+  const resolvedDailyAmountPaise = hasExplicitPaise
+    ? dailyAmountPaise
+    : Number(price) > 0 && dailyRoiRate !== undefined
+      ? Math.max(0, Math.round(Math.round(Number(price) * 100) * Number(dailyRoiRate)))
+      : null;
 
   const plan = await Plan.create({
     name: name?.trim(),
@@ -468,7 +483,8 @@ export const createPlan = async (planData) => {
     description: description !== undefined ? String(description).trim() : '',
     price,
     durationDays,
-    dailyRoiRate: dailyRoiRate !== undefined ? dailyRoiRate : 0,
+    dailyRoiRate: effectiveDailyRate,
+    ...(resolvedDailyAmountPaise !== null ? { dailyAmountPaise: resolvedDailyAmountPaise } : {}),
     hashRate: hashRate !== undefined ? String(hashRate).trim() : '',
     features: Array.isArray(features) ? features : [],
     isActive: isActive !== undefined ? isActive : true,
@@ -536,6 +552,7 @@ export const updatePlan = async (planId, updateData) => {
     price,
     durationDays,
     dailyRoiRate,
+    dailyAmountPaise,
     hashRate,
     features,
     isActive,
@@ -547,7 +564,27 @@ export const updatePlan = async (planId, updateData) => {
   if (description !== undefined) plan.description = String(description).trim();
   if (price !== undefined) plan.price = price;
   if (durationDays !== undefined) plan.durationDays = durationDays;
-  if (dailyRoiRate !== undefined) plan.dailyRoiRate = dailyRoiRate;
+  if (dailyAmountPaise !== undefined && dailyAmountPaise !== null) {
+    plan.dailyAmountPaise = dailyAmountPaise;
+    if (Number(plan.price) > 0) {
+      plan.dailyRoiRate = dailyAmountPaise / Math.round(Number(plan.price) * 100);
+    } else if (dailyRoiRate !== undefined) {
+      plan.dailyRoiRate = dailyRoiRate;
+    }
+  } else {
+    if (dailyAmountPaise === null) {
+      plan.dailyAmountPaise = null;
+    }
+    if (dailyRoiRate !== undefined) {
+      plan.dailyRoiRate = dailyRoiRate;
+      if (dailyAmountPaise === undefined) {
+        plan.dailyAmountPaise =
+          Number(plan.price) > 0
+            ? Math.round(Math.round(Number(plan.price) * 100) * dailyRoiRate)
+            : null;
+      }
+    }
+  }
   if (hashRate !== undefined) plan.hashRate = String(hashRate).trim();
   if (features !== undefined) plan.features = Array.isArray(features) ? features : [];
   if (isActive !== undefined) plan.isActive = Boolean(isActive);

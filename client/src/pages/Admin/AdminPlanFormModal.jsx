@@ -1,17 +1,33 @@
 import { useState } from 'react';
 import { planService } from '../../services';
 import { Button } from '../../components/common';
-import { calculatePlanMetrics } from '../../utils/planCalculations';
+import { calculatePlanMetrics, toPaise, fromPaise } from '../../utils/planCalculations';
 
 function getInitialFormData(plan) {
   if (plan) {
+    const metrics = calculatePlanMetrics(
+      plan.price || 0,
+      plan.durationDays || 30,
+      plan.dailyRoiRate ?? 0,
+      plan.dailyAmountPaise
+    );
     return {
       name: plan.name || '',
       tag: plan.tag || '',
       description: plan.description || '',
       price: plan.price != null ? String(plan.price) : '',
       durationDays: plan.durationDays != null ? String(plan.durationDays) : '',
-      dailyRoiRate: plan.dailyRoiRate != null ? String(plan.dailyRoiRate) : '',
+      dailyAmount:
+        plan.dailyAmountPaise != null || Number(plan.dailyRoiRate || 0) > 0
+          ? metrics.dailyAmount.toFixed(2)
+          : '',
+      dailyRoiRate:
+        plan.dailyAmountPaise != null && Number(plan.price) > 0
+          ? String(metrics.approvedDailyRate)
+          : plan.dailyRoiRate != null
+            ? String(plan.dailyRoiRate)
+            : '',
+      rateSource: plan.dailyAmountPaise != null ? 'amount' : 'rate',
       hashRate: plan.hashRate || '',
       featuresText: Array.isArray(plan.features) ? plan.features.join('\n') : '',
       isActive: plan.isActive !== undefined ? Boolean(plan.isActive) : true,
@@ -24,7 +40,9 @@ function getInitialFormData(plan) {
     description: '',
     price: '',
     durationDays: '30',
+    dailyAmount: '',
     dailyRoiRate: '0.015',
+    rateSource: 'rate',
     hashRate: '',
     featuresText: 'Dedicated Tier-4 Compute Slot\nDaily Automated Yield Settlement\n24/7 Cluster Monitoring',
     isActive: true,
@@ -43,10 +61,52 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
 
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
-    setFormData((prev) => ({
-      ...prev,
-      [name]: type === 'checkbox' ? checked : value,
-    }));
+    setFormData((prev) => {
+      if (type === 'checkbox') {
+        return { ...prev, [name]: checked };
+      }
+
+      const next = { ...prev, [name]: value };
+      const pricePaise = toPaise(name === 'price' ? value : next.price);
+
+      if (name === 'dailyAmount') {
+        next.rateSource = 'amount';
+        if (value === '') {
+          next.dailyRoiRate = '';
+        } else {
+          const amtNum = Number(value);
+          if (Number.isFinite(amtNum) && amtNum >= 0 && pricePaise > 0) {
+            next.dailyRoiRate = String(toPaise(amtNum) / pricePaise);
+          }
+        }
+      } else if (name === 'dailyRoiRate') {
+        next.rateSource = 'rate';
+        if (value === '') {
+          next.dailyAmount = '';
+        } else {
+          const rateNum = Number(value);
+          if (Number.isFinite(rateNum) && rateNum >= 0 && pricePaise > 0) {
+            const derivedPaise = Math.max(0, Math.round(pricePaise * rateNum));
+            next.dailyAmount = fromPaise(derivedPaise).toFixed(2);
+          }
+        }
+      } else if (name === 'price' && pricePaise > 0) {
+        if (prev.rateSource === 'amount' && prev.dailyAmount !== '') {
+          const amtNum = Number(prev.dailyAmount);
+          if (Number.isFinite(amtNum) && amtNum >= 0) {
+            next.dailyRoiRate = String(toPaise(amtNum) / pricePaise);
+          }
+        } else if (prev.dailyRoiRate !== '') {
+          const rateNum = Number(prev.dailyRoiRate);
+          if (Number.isFinite(rateNum) && rateNum >= 0) {
+            const derivedPaise = Math.max(0, Math.round(pricePaise * rateNum));
+            next.dailyAmount = fromPaise(derivedPaise).toFixed(2);
+          }
+        }
+      }
+
+      return next;
+    });
     if (error) setError(null);
   };
 
@@ -62,6 +122,8 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
 
     const priceNum = Number(formData.price);
     const durationNum = Number(formData.durationDays);
+    const hasDailyAmount = String(formData.dailyAmount ?? '').trim() !== '';
+    const dailyAmountNum = hasDailyAmount ? Number(formData.dailyAmount) : null;
     const roiNum = formData.dailyRoiRate !== '' ? Number(formData.dailyRoiRate) : 0;
     const sortOrderNum = formData.sortOrder !== '' ? Number(formData.sortOrder) : 0;
 
@@ -72,23 +134,45 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
       return;
     }
 
-    if (isNaN(priceNum) || priceNum <= 0) {
+    if (!Number.isFinite(priceNum) || priceNum <= 0) {
       setError('Price must be a positive number greater than 0.');
       setIsSubmitting(false);
       return;
     }
 
-    if (isNaN(durationNum) || !Number.isInteger(durationNum) || durationNum < 1) {
+    if (!Number.isFinite(durationNum) || !Number.isInteger(durationNum) || durationNum < 1) {
       setError('Duration must be an integer of at least 1 day.');
       setIsSubmitting(false);
       return;
     }
 
-    if (isNaN(roiNum) || roiNum < 0) {
+    if (hasDailyAmount) {
+      if (!Number.isFinite(dailyAmountNum) || dailyAmountNum < 0) {
+        setError('Daily amount cannot be negative.');
+        setIsSubmitting(false);
+        return;
+      }
+      if (Math.abs(Math.round(dailyAmountNum * 100) - dailyAmountNum * 100) > 1e-6) {
+        setError('Daily amount cannot have more than 2 decimal places.');
+        setIsSubmitting(false);
+        return;
+      }
+    }
+
+    if (!Number.isFinite(roiNum) || roiNum < 0) {
       setError('Daily ROI rate cannot be negative.');
       setIsSubmitting(false);
       return;
     }
+
+    const dailyAmountPaise = hasDailyAmount
+      ? toPaise(dailyAmountNum)
+      : Math.max(0, Math.round(toPaise(priceNum) * roiNum));
+
+    const effectiveRoi =
+      toPaise(priceNum) > 0 && hasDailyAmount
+        ? dailyAmountPaise / toPaise(priceNum)
+        : roiNum;
 
     const payload = {
       name: formData.name.trim(),
@@ -96,7 +180,8 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
       description: formData.description.trim(),
       price: priceNum,
       durationDays: durationNum,
-      dailyRoiRate: roiNum,
+      dailyRoiRate: effectiveRoi,
+      dailyAmountPaise,
       hashRate: formData.hashRate.trim(),
       features,
       isActive: Boolean(formData.isActive),
@@ -227,7 +312,7 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
             />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div>
               <label className="block font-semibold uppercase text-gray-300 mb-1">
                 Price (₹ INR) *
@@ -264,34 +349,57 @@ export function AdminPlanFormModal({ isOpen, plan, onClose, onSuccess }) {
 
             <div>
               <label className="block font-semibold uppercase text-gray-300 mb-1">
+                Daily Amount (₹)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                name="dailyAmount"
+                value={formData.dailyAmount}
+                onChange={handleChange}
+                placeholder="102.50"
+                className="w-full px-3.5 py-2 rounded-xl bg-white/[0.04] border border-purple-900/40 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-[#7A56D6]"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold uppercase text-gray-300 mb-1">
                 Daily Rate (Decimal)
               </label>
               <input
                 type="number"
-                step="0.0001"
+                step="any"
                 min="0"
                 name="dailyRoiRate"
                 value={formData.dailyRoiRate}
                 onChange={handleChange}
-                placeholder="0.015 (1.5%/day)"
+                placeholder="0.05125"
                 className="w-full px-3.5 py-2 rounded-xl bg-white/[0.04] border border-purple-900/40 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-[#7A56D6]"
               />
             </div>
           </div>
 
           {(() => {
+            const explicitPaise =
+              String(formData.dailyAmount ?? '').trim() !== '' &&
+              Number.isFinite(Number(formData.dailyAmount)) &&
+              Number(formData.dailyAmount) >= 0
+                ? toPaise(formData.dailyAmount)
+                : null;
             const preview = calculatePlanMetrics(
               formData.price || 0,
               formData.durationDays || 30,
-              formData.dailyRoiRate || 0
+              formData.dailyRoiRate || 0,
+              explicitPaise
             );
             return (
               <div className="p-3 rounded-xl bg-purple-950/30 border border-purple-800/40 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-300">
                 <span>
-                  Daily Rate: <strong className="text-emerald-400">+{preview.dailyPercentage.toFixed(2)}%</strong>
+                  Daily Rate: <strong className="text-emerald-400">+{preview.dailyPercentageDisplay}% / day</strong>
                 </span>
                 <span>
-                  Daily Earning: <strong className="text-emerald-400">₹{preview.dailyAmount.toFixed(2)}/day</strong>
+                  Daily Earning: <strong className="text-emerald-400">₹{preview.dailyAmount.toFixed(2)} / day</strong>
                 </span>
                 <span>
                   Indicative {preview.durationDays}-Day Total: <strong className="text-purple-300">₹{preview.illustrativeTotal.toFixed(2)}</strong>

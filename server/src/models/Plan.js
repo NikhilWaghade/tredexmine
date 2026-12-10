@@ -23,6 +23,10 @@ const planSchema = new mongoose.Schema(
       type: Number,
       required: [true, 'Plan price is required'],
       min: [0.01, 'Plan price must be greater than zero'],
+      validate: {
+        validator: Number.isFinite,
+        message: 'Plan price must be a finite number',
+      },
     },
     durationDays: {
       type: Number,
@@ -37,6 +41,19 @@ const planSchema = new mongoose.Schema(
       type: Number,
       default: 0,
       min: [0, 'Daily ROI rate cannot be negative'],
+      validate: {
+        validator: Number.isFinite,
+        message: 'Daily ROI rate must be a finite number',
+      },
+    },
+    dailyAmountPaise: {
+      type: Number,
+      default: null,
+      min: [0, 'Daily amount in paise cannot be negative'],
+      validate: {
+        validator: (v) => v === null || v === undefined || Number.isInteger(v),
+        message: 'Daily amount in paise must be an integer',
+      },
     },
     hashRate: {
       type: String,

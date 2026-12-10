@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 import { Wallet } from '../models/Wallet.js';
 import { Transaction } from '../models/Transaction.js';
 import { Deposit } from '../models/Deposit.js';
+import { Payment } from '../models/Payment.js';
+import { GatewayPaymentClaim, claimGatewayPaymentId } from '../models/GatewayPaymentClaim.js';
 import { Withdrawal } from '../models/Withdrawal.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { User } from '../models/User.js';
@@ -635,7 +637,24 @@ const assertUniqueDepositPaymentId = async (depositId, paymentId) => {
       'Duplicate payment ID: this gateway payment has already been linked to another deposit'
     );
     error.statusCode = 409;
+    error.code = 'ERR_DUPLICATE_PAYMENT_ID';
     throw error;
+  }
+
+  const canQueryPaymentModel =
+    typeof Payment.findOne === 'function' &&
+    (mongoose.connection?.readyState === 1 || Payment.findOne !== mongoose.Model.findOne);
+
+  if (canQueryPaymentModel) {
+    const conflictPayment = await Payment.findOne({ paymentId: normalizedPid });
+    if (conflictPayment && conflictPayment._id) {
+      const error = new Error(
+        `Duplicate payment ID ${normalizedPid}: already linked to a plan purchase payment`
+      );
+      error.statusCode = 409;
+      error.code = 'ERR_DUPLICATE_PAYMENT_ID';
+      throw error;
+    }
   }
 };
 
@@ -2224,8 +2243,28 @@ export const processDepositCredit = async ({
       };
     }
 
-    // Enforce unique paymentId before claiming credit
+    // Enforce unique paymentId across Deposits & Payments atomically before claiming credit
     await assertUniqueDepositPaymentId(depositId, effectivePaymentId);
+    if (effectivePaymentId) {
+      try {
+        await claimGatewayPaymentId({
+          paymentId: effectivePaymentId,
+          entityType: 'deposit',
+          entityId: depositId,
+          session: activeSession,
+        });
+      } catch (claimErr) {
+        if (claimErr?.isGatewayClaimConflict) {
+          const dupErr = new Error(
+            'Duplicate payment ID: this gateway payment has already been linked to another transaction'
+          );
+          dupErr.statusCode = 409;
+          dupErr.code = 'ERR_DUPLICATE_PAYMENT_ID';
+          throw dupErr;
+        }
+        throw claimErr;
+      }
+    }
 
     // 2. Atomic Single-Winner CAS claim:
     let claimedDeposit = null;

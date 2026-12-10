@@ -13,6 +13,7 @@
  */
 
 import { isFinancialOperationsEnabled } from './validateEnv.js';
+import { isIntegrityIndexesReady } from './db.js';
 
 const PLACEHOLDER_VALUE_RE = /^(placeholder|dummy|test_only_invalid|change_me|your_)/i;
 
@@ -61,9 +62,11 @@ export const getBankTransferConfig = () => {
     accountHolderName && bankName && accountNumber && ifscCode
   );
 
-  const financialOperationsEnabled = isFinancialOperationsEnabled();
+  const integrityIndexesReady = isIntegrityIndexesReady();
+  const financialOperationsFlagEnabled = isFinancialOperationsEnabled();
+  const financialOperationsEnabled = financialOperationsFlagEnabled && integrityIndexesReady;
 
-  // Deposit fails safely if global switch, deposit flag, or required bank configuration is missing
+  // Deposit fails safely if global switch, integrity indexes, deposit flag, or required bank configuration is missing
   const depositActive =
     financialOperationsEnabled && bankTransferEnabled && bankDepositFlag && hasValidBankConfiguration;
   const withdrawalActive =
@@ -72,7 +75,11 @@ export const getBankTransferConfig = () => {
   let unavailableReason = null;
   let unavailableMessage = null;
 
-  if (!financialOperationsEnabled) {
+  if (!integrityIndexesReady) {
+    unavailableReason = 'INTEGRITY_INDEXES_MISSING';
+    unavailableMessage =
+      'Payments are temporarily unavailable. Please try again later or contact support.';
+  } else if (!financialOperationsFlagEnabled) {
     unavailableReason = 'FINANCIAL_OPERATIONS_DISABLED';
     unavailableMessage =
       'Financial operations are currently paused pending operational activation.';

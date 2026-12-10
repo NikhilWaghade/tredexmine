@@ -109,7 +109,7 @@ export const validateReferralCode = async (code) => {
  * Process referral reward when a referred user's first eligible plan purchase is confirmed
  *
  * Guaranteed Invariants:
- * 1. Fixed reward of strictly ₹300 INR.
+ * 1. Tiered reward mapped by eligible plan amount (₹300->₹100, ₹500->₹150, ₹1000->₹250, ₹2000->₹400, ₹5000->₹500; ₹10,000 tier requires business approval).
  * 2. Referrer receives reward, NOT the referred user.
  * 3. Exactly one reward per referred user across their lifetime.
  * 4. A qualifying payment record can never generate multiple rewards.
@@ -445,6 +445,23 @@ export const getReferralSummary = async (userId) => {
     0
   );
 
+  // Sum any PENDING ReferralReward rows separately from pending referred user count (never treat as available balance)
+  let pendingAmount = 0;
+  try {
+    const pendingRewardDocs = await ReferralReward.find({
+      referrer: user._id,
+      status: 'PENDING',
+    }).select('rewardAmount');
+    if (Array.isArray(pendingRewardDocs)) {
+      pendingAmount = pendingRewardDocs.reduce(
+        (acc, r) => acc + Number(r.rewardAmount || 0),
+        0
+      );
+    }
+  } catch {
+    pendingAmount = 0;
+  }
+
   // Count pending referrals (registered, plan not yet purchased)
   const pendingRewards = await User.countDocuments({
     referredBy: user._id,
@@ -462,7 +479,11 @@ export const getReferralSummary = async (userId) => {
     totalReferrals,
     eligibleReferrals,
     pendingRewards,
+    pendingRewardsCount: pendingRewards,
+    pendingAmount,
     totalRewardsEarned,
+    unapprovedTiersNote:
+      'Referral rewards for the ₹10,000 tier are not configured and require separate business approval.',
   };
 };
 
@@ -489,36 +510,65 @@ export const getReferralHistory = async (userId, options = {}) => {
 
   const referredUsers = await query;
 
-  // Retrieve matching reward records for accurate reward metadata
+  // Retrieve matching reward records for accurate reward metadata & qualifying plan info
   const referredUserIds = referredUsers.map((u) => u._id);
-  const rewards = await ReferralReward.find({
+  let rewardQuery = ReferralReward.find({
     referrer: userId,
     referredUser: { $in: referredUserIds },
-  }).select('referredUser status rewardAmount creditedAt');
+  }).select('referredUser status rewardAmount planAmount qualifyingPlan reference creditedAt');
+  if (typeof rewardQuery?.populate === 'function') {
+    rewardQuery = rewardQuery.populate('qualifyingPlan', 'name price');
+  }
+  const rewards = await rewardQuery;
 
   const rewardMap = new Map();
-  rewards.forEach((r) => {
+  (Array.isArray(rewards) ? rewards : []).forEach((r) => {
     rewardMap.set(String(r.referredUser), r);
   });
 
   const formattedReferrals = referredUsers.map((u) => {
     const reward = rewardMap.get(String(u._id));
     const isCredited = reward?.status === 'CREDITED' || u.referralRewardStatus === 'REWARDED';
+    const isReversed = reward?.status === 'REVERSED';
+    const planDoc = reward?.qualifyingPlan && typeof reward.qualifyingPlan === 'object' ? reward.qualifyingPlan : null;
+    const qualifyingPlanAmount = Number(reward?.planAmount || planDoc?.price || 0) || null;
+    const qualifyingPlanName = planDoc?.name || (qualifyingPlanAmount ? `₹${qualifyingPlanAmount} Plan` : null);
 
     return {
       id: String(u._id),
       displayName: maskUserIdentifier(u.name),
       registeredAt: u.createdAt,
-      status: isCredited ? 'Active (Plan Purchased)' : 'Registered (Awaiting Plan)',
-      rewardStatus: isCredited ? 'CREDITED' : 'PENDING',
+      status: isReversed
+        ? 'Reversed / Under Review'
+        : isCredited
+          ? 'Active (Plan Purchased)'
+          : 'Registered (Awaiting Plan)',
+      rewardStatus: reward?.status || (isCredited ? 'CREDITED' : 'PENDING'),
       rewardAmount: isCredited ? Number(reward?.rewardAmount || 0) : 0,
       currency: 'INR',
       creditedAt: reward?.creditedAt || null,
+      qualifyingPlanName,
+      qualifyingPlanAmount,
+      transactionReference: isCredited ? reward?.reference || null : null,
     };
   });
 
+  const referralTransactions = formattedReferrals
+    .filter((item) => item.rewardStatus === 'CREDITED' && item.rewardAmount > 0)
+    .map((item) => ({
+      id: item.id,
+      reference: item.transactionReference,
+      amount: item.rewardAmount,
+      currency: item.currency,
+      planName: item.qualifyingPlanName,
+      planAmount: item.qualifyingPlanAmount,
+      creditedAt: item.creditedAt,
+      status: 'CREDITED',
+    }));
+
   return {
     referrals: formattedReferrals,
+    referralTransactions,
     pagination: {
       total,
       page,

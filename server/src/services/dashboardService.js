@@ -10,7 +10,11 @@ import {
   getConfiguredTimezone,
   resolveSubscriptionEarningTerms,
 } from './dailyEarningService.js';
-import { fromPaise, toPaise } from '../utils/planCalculations.js';
+import {
+  formatDailyPercentageDisplay,
+  fromPaise,
+  toPaise,
+} from '../utils/planCalculations.js';
 
 /**
  * Dashboard Service - Consolidates authenticated user account metrics, active plans,
@@ -196,6 +200,9 @@ export const getUserDashboard = async (userId) => {
       dailyRoiRate: terms.approvedDailyRate,
       dailyEarning: terms.dailyAmount,
       dailyEarningAmount: terms.dailyAmount,
+      dailyEarningPaise: terms.dailyAmountPaise,
+      dailyPercentageDisplay: formatDailyPercentageDisplay(terms.approvedDailyRate * 100),
+      illustrativeTotal: fromPaise(terms.dailyAmountPaise * durationDays),
       hashRate: p.hashRate || 'Standard',
       features: p.features || [],
       startDate: p.startDate,

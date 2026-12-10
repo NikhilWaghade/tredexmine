@@ -130,9 +130,15 @@ export function PlanDetailsModal({
               const metrics = calculatePlanMetrics(
                 plan.price,
                 plan.durationDays || 30,
-                plan.dailyRoiRate ?? 0
+                plan.dailyRoiRate ?? 0,
+                plan.dailyAmountPaise
               );
-              const hasApprovedRate = Number(metrics.dailyRoiRate) > 0;
+              const hasApprovedRate =
+                Number(metrics.dailyRoiRate) > 0 || Number(metrics.dailyAmountPaise) > 0;
+              const dailyPercentDisplay =
+                plan.dailyPercentageDisplay ??
+                metrics.dailyPercentageDisplay ??
+                Number(metrics.dailyPercentage).toFixed(2);
               return (
                 <>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-xl bg-white/[0.03] border border-white/10 mb-4">
@@ -157,11 +163,11 @@ export function PlanDetailsModal({
                         Approved Daily Rate
                       </span>
                       <span className="text-lg font-bold text-emerald-400">
-                        {hasApprovedRate ? `+${Number(metrics.dailyPercentage).toFixed(2)}%` : 'N/A'}
+                        {hasApprovedRate ? `+${dailyPercentDisplay}% / day` : 'N/A'}
                       </span>
                       {hasApprovedRate && (
                         <span className="text-[10px] text-gray-400 block">
-                          ₹{Number(metrics.dailyAmount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/day
+                          ₹{Number(plan.dailyAmount ?? metrics.dailyAmount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / day
                         </span>
                       )}
                     </div>
@@ -171,7 +177,7 @@ export function PlanDetailsModal({
                       </span>
                       <span className="text-lg font-bold text-purple-300">
                         {hasApprovedRate
-                          ? `₹${Number(metrics.illustrativeTotal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                          ? `₹${Number(plan.illustrativeTotal ?? metrics.illustrativeTotal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
                           : 'N/A'}
                       </span>
                     </div>
