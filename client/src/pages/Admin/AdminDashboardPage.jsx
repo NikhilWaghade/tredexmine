@@ -543,6 +543,45 @@ export function AdminDashboardPage({ initialTab = 'overview' }) {
                   </div>
                 </div>
 
+                {/* Admin Integrity Index Diagnostic Banner (Admin Only) */}
+                {overviewMetrics.integrityIndexStatus &&
+                  (!overviewMetrics.integrityIndexStatus.verified ||
+                    (overviewMetrics.integrityIndexStatus.coexistingNonUniqueIndexes?.length || 0) > 0) && (
+                    <div
+                      className={`p-4 rounded-2xl border text-xs ${
+                        !overviewMetrics.integrityIndexStatus.verified
+                          ? 'bg-rose-950/40 border-rose-700/60 text-rose-200'
+                          : 'bg-amber-950/30 border-amber-700/50 text-amber-200'
+                      }`}
+                    >
+                      <div className="font-bold text-sm mb-1">
+                        {!overviewMetrics.integrityIndexStatus.verified
+                          ? 'Database Integrity Index Alert — Financial Operations Paused (503)'
+                          : 'Database Integrity Advisory — Redundant Legacy Indexes Detected'}
+                      </div>
+                      {!overviewMetrics.integrityIndexStatus.verified &&
+                        Array.isArray(overviewMetrics.integrityIndexStatus.missingOrInvalid) && (
+                          <ul className="list-disc pl-5 space-y-0.5 text-rose-300/90">
+                            {overviewMetrics.integrityIndexStatus.missingOrInvalid.map((item, idx) => (
+                              <li key={idx}>
+                                <span className="font-mono">{item.label || item.collection}</span> —{' '}
+                                <span className="font-semibold">{item.reason}</span>
+                                {item.indexName ? ` (index: ${item.indexName})` : ''}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      {(overviewMetrics.integrityIndexStatus.coexistingNonUniqueIndexes?.length || 0) > 0 && (
+                        <p className="mt-1 text-amber-300/90">
+                          Coexisting redundant non-unique indexes:{' '}
+                          {overviewMetrics.integrityIndexStatus.coexistingNonUniqueIndexes
+                            .map((c) => `${c.collection}.${c.redundantIndexName}`)
+                            .join(', ')}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                 {/* 8 Interactive Overview Metric Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   {/* Card 1: Total Users */}

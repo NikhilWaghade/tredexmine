@@ -1,7 +1,14 @@
 import { useState, useEffect, useRef } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { planService, paymentService } from '../../services';
 import { Button } from '../../components/common';
 import { useAuth } from '../../context';
+import { ROUTES } from '../../constants';
+import {
+  calculatePlanMetrics,
+  deriveCheckoutAvailability,
+  PENDING_PLAN_CHECKOUT_STORAGE_KEY,
+} from '../../utils/planCalculations';
 
 export function PurchaseConfirmationModal({
   plan,
@@ -10,11 +17,16 @@ export function PurchaseConfirmationModal({
   onSuccess,
 }) {
   const { user } = useAuth();
+  const navigate = useNavigate();
+  const location = useLocation();
 
-  // Payment gateway configuration state (Razorpay/UPI availability)
+  // Payment gateway & financial availability state (separated from wallet balance sufficiency)
   const [gatewayConfig, setGatewayConfig] = useState({
     isConfigured: false,
+    gatewayAvailable: false,
+    walletAvailable: true,
     financialOperationsEnabled: true,
+    unavailableReason: null,
     unavailableMessage: '',
     keyId: '',
     currency: 'INR',
@@ -22,8 +34,8 @@ export function PurchaseConfirmationModal({
   });
   const [isConfigLoading, setIsConfigLoading] = useState(true);
 
-  // Payment method selection: 'upi' | 'wallet' (defaults to 'wallet' when gateway unconfigured)
-  const [paymentMethod, setPaymentMethod] = useState('wallet');
+  // Payment method selection: 'upi' | 'wallet'
+  const [paymentMethod, setPaymentMethod] = useState('upi');
 
   // Checkout process states: 'idle' | 'creating_order' | 'gateway_open' | 'verifying' | 'success' | 'error'
   const [checkoutState, setCheckoutState] = useState('idle');
@@ -31,6 +43,7 @@ export function PurchaseConfirmationModal({
   const [error, setError] = useState(null);
   const [activatedData, setActivatedData] = useState(null);
   const planOrderAttemptRef = useRef({ key: null, planId: null });
+  const inFlightSubmitRef = useRef(false);
 
   const getOrCreatePlanOrderIdempotencyKey = (targetPlanId) => {
     if (
@@ -56,36 +69,52 @@ export function PurchaseConfirmationModal({
         if (!isMounted) return;
 
         const config = response?.data || response || {};
-        const configured = Boolean(config.isConfigured);
         const financialOpsEnabled = config.financialOperationsEnabled !== false;
+        const gatewayAvail =
+          financialOpsEnabled && Boolean(config.gatewayAvailable ?? config.isConfigured);
+        const walletAvail = financialOpsEnabled && config.walletAvailable !== false;
 
         setGatewayConfig({
-          isConfigured: configured,
+          isConfigured: gatewayAvail,
+          gatewayAvailable: gatewayAvail,
+          walletAvailable: walletAvail,
           financialOperationsEnabled: financialOpsEnabled,
+          unavailableReason: config.unavailableReason || null,
           unavailableMessage: config.unavailableMessage || '',
           keyId: config.keyId || '',
           currency: config.currency || 'INR',
           isSandbox: Boolean(config.isSandbox),
         });
 
-        // Set initial payment method: if configured, prefer 'upi'; otherwise enforce 'wallet'
-        if (configured) {
+        // Prefer direct UPI gateway whenever available regardless of wallet balance;
+        // fall back to wallet only if gateway is unavailable while wallet is funded and available.
+        const currentBal = wallet?.balance != null ? Number(wallet.balance) : 0;
+        const planCost = plan?.price != null ? Number(plan.price) : 0;
+        if (gatewayAvail) {
           setPaymentMethod('upi');
-        } else {
+        } else if (walletAvail && currentBal >= planCost) {
           setPaymentMethod('wallet');
+        } else {
+          setPaymentMethod('upi');
         }
       } catch (err) {
         console.warn('[PurchaseConfirmationModal] Failed to load payment configuration:', err);
         if (isMounted) {
+          const is503 = err?.response?.status === 503;
           setGatewayConfig({
             isConfigured: false,
-            financialOperationsEnabled: true,
-            unavailableMessage: '',
+            gatewayAvailable: false,
+            walletAvailable: !is503,
+            financialOperationsEnabled: !is503,
+            unavailableReason: is503 ? 'SERVICE_UNAVAILABLE' : 'CONFIG_LOAD_FAILED',
+            unavailableMessage: is503
+              ? 'Payments are temporarily unavailable. Please try again later or contact support.'
+              : '',
             keyId: '',
             currency: 'INR',
             isSandbox: false,
           });
-          setPaymentMethod('wallet');
+          setPaymentMethod('upi');
         }
       } finally {
         if (isMounted) {
@@ -98,27 +127,84 @@ export function PurchaseConfirmationModal({
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [plan?.price, wallet?.balance]);
 
   if (!plan) return null;
 
   const currentWalletBalance = wallet?.balance != null ? Number(wallet.balance) : 0;
-  const planPrice = Number(plan.price);
+  const {
+    topUp,
+    financialOpsAllowed,
+    gatewayEligible,
+    walletEligible,
+    addMoneyAllowed,
+    upiButtonLabel,
+    walletButtonLabel,
+    addMoneyButtonLabel,
+  } = deriveCheckoutAvailability({
+    gatewayConfig,
+    planPrice: plan.price,
+    walletBalance: currentWalletBalance,
+  });
+
+  const planPrice = topUp.planPrice;
   const formattedInrPrice = `₹${planPrice.toLocaleString('en-IN')}`;
-  const isSufficientWalletBalance = currentWalletBalance >= planPrice;
+  const isSufficientWalletBalance = topUp.isSufficientWalletBalance;
 
   const isProcessing =
     checkoutState === 'creating_order' ||
     checkoutState === 'gateway_open' ||
     checkoutState === 'verifying';
 
+  const handleAddMoneyToWallet = () => {
+    if (!addMoneyAllowed || isProcessing) return;
+    const pendingContext = {
+      planId: plan._id,
+      planName: plan.name,
+      planPrice: topUp.planPrice,
+      requiredAmount: topUp.requiredAmount,
+      suggestedDepositAmount: topUp.suggestedDepositAmount,
+      returnPath: location.pathname || ROUTES.PLANS,
+    };
+    try {
+      sessionStorage.setItem(
+        PENDING_PLAN_CHECKOUT_STORAGE_KEY,
+        JSON.stringify(pendingContext)
+      );
+    } catch {
+      // Ignore storage access restrictions
+    }
+    onClose?.();
+    navigate(
+      `${ROUTES.WALLET}?tab=deposit&amount=${encodeURIComponent(
+        topUp.suggestedDepositAmount
+      )}&planId=${encodeURIComponent(plan._id)}`,
+      {
+        state: {
+          ...pendingContext,
+          openTab: 'deposit',
+          depositMethod: 'gateway',
+        },
+      }
+    );
+  };
+
   // --- UPI Gateway Checkout Flow (Razorpay) ---
   const handleUpiCheckout = async () => {
-    if (!gatewayConfig.isConfigured) {
-      setError('Payment gateway is currently unavailable. Payment Gateway Pending Configuration.');
+    if (inFlightSubmitRef.current || isProcessing) return;
+    if (!financialOpsAllowed) {
+      setError(
+        gatewayConfig.unavailableMessage ||
+          'Payments are temporarily unavailable. Please try again later or contact support.'
+      );
+      return;
+    }
+    if (!gatewayEligible) {
+      setError(gatewayConfig.unavailableMessage || 'UPI Gateway Temporarily Unavailable.');
       return;
     }
 
+    inFlightSubmitRef.current = true;
     setCheckoutState('creating_order');
     setError(null);
     setStatusMessage('Initiating secure gateway order...');
@@ -144,9 +230,7 @@ export function PurchaseConfirmationModal({
       // Check if test key placeholder is present
       const effectiveKey = keyId || gatewayConfig.keyId;
       if (!effectiveKey || effectiveKey.includes('placeholder')) {
-        throw new Error(
-          'Payment Gateway Pending Configuration: Razorpay sandbox keys are not configured.'
-        );
+        throw new Error('UPI Gateway Temporarily Unavailable.');
       }
 
       // 3. Open official Razorpay Checkout modal
@@ -198,10 +282,13 @@ export function PurchaseConfirmationModal({
               verifyErr.message ||
               'Payment verification error occurred. Please contact support with Order ID: ' + orderId;
             setError(errDetail);
+          } finally {
+            inFlightSubmitRef.current = false;
           }
         },
         modal: {
           ondismiss: () => {
+            inFlightSubmitRef.current = false;
             if (checkoutState !== 'success' && checkoutState !== 'verifying') {
               planOrderAttemptRef.current = { key: null, planId: null };
               setCheckoutState('idle');
@@ -215,6 +302,7 @@ export function PurchaseConfirmationModal({
       const rzpInstance = new window.Razorpay(options);
 
       rzpInstance.on('payment.failed', (resp) => {
+        inFlightSubmitRef.current = false;
         planOrderAttemptRef.current = { key: null, planId: null };
         setCheckoutState('error');
         const reason =
@@ -226,30 +314,52 @@ export function PurchaseConfirmationModal({
 
       rzpInstance.open();
     } catch (err) {
+      inFlightSubmitRef.current = false;
       const status = err.response?.status;
       if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
         planOrderAttemptRef.current = { key: null, planId: null };
       }
       setCheckoutState('error');
-      const apiMsg =
-        err.response?.data?.message ||
-        (err.request
-          ? 'Network error: Unable to contact server. Please check your connection and retry.'
-          : err.message || 'An error occurred while initiating checkout.');
-      setError(apiMsg);
+      if (status === 503) {
+        planOrderAttemptRef.current = { key: null, planId: null };
+        const friendly503 =
+          'Payments are temporarily unavailable. Please try again later or contact support.';
+        setGatewayConfig((prev) => ({
+          ...prev,
+          isConfigured: false,
+          gatewayAvailable: false,
+          walletAvailable: false,
+          financialOperationsEnabled: false,
+          unavailableMessage: friendly503,
+        }));
+        setError(friendly503);
+      } else {
+        const apiMsg =
+          err.response?.data?.message ||
+          (err.request
+            ? 'Network error: Unable to contact server. Please check your connection and retry.'
+            : err.message || 'An error occurred while initiating checkout.');
+        setError(apiMsg);
+      }
     }
   };
 
   // --- Existing Internal Wallet Balance Purchase Flow ---
   const handleWalletPurchase = async () => {
-    if (gatewayConfig.financialOperationsEnabled === false) {
+    if (inFlightSubmitRef.current || isProcessing) return;
+    if (!financialOpsAllowed) {
       setError(
         gatewayConfig.unavailableMessage ||
           'Financial operations are currently paused pending operational activation.'
       );
       return;
     }
+    if (!isSufficientWalletBalance) {
+      setError('Insufficient Wallet Funds.');
+      return;
+    }
 
+    inFlightSubmitRef.current = true;
     setCheckoutState('verifying');
     setError(null);
     setStatusMessage('Deducting wallet balance & deploying node...');
@@ -277,12 +387,29 @@ export function PurchaseConfirmationModal({
         planOrderAttemptRef.current = { key: null, planId: null };
       }
       setCheckoutState('error');
-      const apiMsg =
-        err.response?.data?.message ||
-        (err.request
-          ? 'Network error: Unable to reach server. Please check your connection.'
-          : err.message || 'An error occurred during wallet purchase.');
-      setError(apiMsg);
+      if (status === 503) {
+        planOrderAttemptRef.current = { key: null, planId: null };
+        const friendly503 =
+          'Payments are temporarily unavailable. Please try again later or contact support.';
+        setGatewayConfig((prev) => ({
+          ...prev,
+          isConfigured: false,
+          gatewayAvailable: false,
+          walletAvailable: false,
+          financialOperationsEnabled: false,
+          unavailableMessage: friendly503,
+        }));
+        setError(friendly503);
+      } else {
+        const apiMsg =
+          err.response?.data?.message ||
+          (err.request
+            ? 'Network error: Unable to reach server. Please check your connection.'
+            : err.message || 'An error occurred during wallet purchase.');
+        setError(apiMsg);
+      }
+    } finally {
+      inFlightSubmitRef.current = false;
     }
   };
 
@@ -340,10 +467,16 @@ export function PurchaseConfirmationModal({
                 <span className="text-purple-300 font-semibold">{plan.hashRate || 'Standard'}</span>
               </div>
               {activatedData?.payment?.paymentId && (
-                <div className="flex justify-between text-gray-400 pt-2 border-t border-white/10 text-[11px]">
-                  <span>Payment Reference:</span>
-                  <span className="text-gray-300 font-mono">{activatedData.payment.paymentId}</span>
-                </div>
+                <>
+                  <div className="flex justify-between text-gray-400">
+                    <span>Wallet Deduction:</span>
+                    <span className="text-emerald-400 font-semibold">₹0.00</span>
+                  </div>
+                  <div className="flex justify-between text-gray-400 pt-2 border-t border-white/10 text-[11px]">
+                    <span>Payment Reference:</span>
+                    <span className="text-gray-300 font-mono">{activatedData.payment.paymentId}</span>
+                  </div>
+                </>
               )}
               {activatedData?.referralReward && activatedData.referralReward.amount && (
                 <div className="flex justify-between text-emerald-400 pt-2 border-t border-emerald-800/40 text-[11px] font-semibold">
@@ -392,29 +525,66 @@ export function PurchaseConfirmationModal({
             )}
 
             {/* Plan Overview Card */}
-            <div className="p-4 rounded-xl bg-white/[0.03] border border-purple-900/30 mb-4">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-semibold text-white">{plan.name}</span>
-                {plan.hashRate && (
-                  <span className="text-xs px-2.5 py-0.5 rounded bg-purple-950/60 border border-purple-800/40 text-purple-300 font-semibold">
-                    {plan.hashRate}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-gray-400 line-clamp-2 mb-3">
-                {plan.description || 'Dedicated cloud computing node allocated to your account.'}
-              </p>
-              <div className="flex items-baseline justify-between pt-2 border-t border-white/10 text-xs">
-                <span className="text-gray-400">Final Amount to Pay:</span>
-                <span className="text-xl font-extrabold text-white tracking-tight">
-                  {formattedInrPrice}
-                  <span className="text-xs text-gray-400 ml-1.5 font-normal">INR</span>
-                </span>
-              </div>
-            </div>
+            {(() => {
+              const planMetrics = calculatePlanMetrics(
+                plan.price,
+                plan.durationDays || 30,
+                plan.dailyRoiRate ?? 0,
+                plan.dailyAmountPaise
+              );
+              const dailyPctDisplay =
+                plan.dailyPercentageDisplay ?? planMetrics.dailyPercentageDisplay;
+              const dailyAmt = Number(plan.dailyAmount ?? planMetrics.dailyAmount);
+              const totalIndicative = Number(
+                plan.illustrativeTotal ?? planMetrics.illustrativeTotal
+              );
+              const hasYield = Number(planMetrics.dailyAmountPaise) > 0 || Number(planMetrics.dailyRoiRate) > 0;
+              return (
+                <div className="p-4 rounded-xl bg-white/[0.03] border border-purple-900/30 mb-4">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-sm font-semibold text-white">{plan.name}</span>
+                    {plan.hashRate && (
+                      <span className="text-xs px-2.5 py-0.5 rounded bg-purple-950/60 border border-purple-800/40 text-purple-300 font-semibold">
+                        {plan.hashRate}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-400 line-clamp-2 mb-3">
+                    {plan.description || 'Dedicated cloud computing node allocated to your account.'}
+                  </p>
+                  {hasYield && (
+                    <div className="grid grid-cols-3 gap-2 py-2.5 px-3 rounded-lg bg-purple-950/25 border border-purple-800/30 text-[11px] mb-3">
+                      <div>
+                        <span className="text-gray-400 block text-[10px]">Daily Rate</span>
+                        <span className="font-bold text-emerald-400">+{dailyPctDisplay}% / day</span>
+                      </div>
+                      <div>
+                        <span className="text-gray-400 block text-[10px]">Daily Amount</span>
+                        <span className="font-bold text-purple-300">
+                          ₹{dailyAmt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / day
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-gray-400 block text-[10px]">{planMetrics.durationDays}-Day Total</span>
+                        <span className="font-bold text-white">
+                          ₹{totalIndicative.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex items-baseline justify-between pt-2 border-t border-white/10 text-xs">
+                    <span className="text-gray-400">Final Amount to Pay ({planMetrics.durationDays} Days):</span>
+                    <span className="text-xl font-extrabold text-white tracking-tight">
+                      {formattedInrPrice}
+                      <span className="text-xs text-gray-400 ml-1.5 font-normal">INR</span>
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
 
-            {/* Financial Operations Paused or Payment Gateway Pending Configuration Alert Banner */}
-            {!gatewayConfig.isConfigured && !isConfigLoading && (
+            {/* Financial Operations Paused or UPI Gateway Temporarily Unavailable Alert Banner */}
+            {(!financialOpsAllowed || !gatewayEligible) && !isConfigLoading && (
               <div
                 id="gateway-pending-alert"
                 className="mb-4 p-3.5 rounded-xl bg-amber-950/40 border border-amber-800/50 text-amber-200 text-xs flex items-start gap-2.5"
@@ -424,15 +594,16 @@ export function PurchaseConfirmationModal({
                 </svg>
                 <div className="flex-1">
                   <span className="font-semibold block mb-0.5">
-                    {gatewayConfig.financialOperationsEnabled === false
+                    {!financialOpsAllowed
                       ? 'Financial Operations Paused'
-                      : 'Payment Gateway Pending Configuration'}
+                      : 'UPI Gateway Temporarily Unavailable'}
                   </span>
                   <span className="text-amber-300/80 leading-relaxed">
-                    {gatewayConfig.financialOperationsEnabled === false
+                    {!financialOpsAllowed
                       ? gatewayConfig.unavailableMessage ||
                         'Plan purchases and online payments are currently paused pending operational activation.'
-                      : 'Online UPI checkout is temporarily disabled. Please use your internal wallet balance to activate this plan.'}
+                      : gatewayConfig.unavailableMessage ||
+                        'Online UPI checkout is temporarily unavailable. Please try again later or use your internal wallet if sufficient funds are available.'}
                   </span>
                 </div>
               </div>
@@ -445,77 +616,181 @@ export function PurchaseConfirmationModal({
               </label>
 
               <div className="grid grid-cols-2 gap-3">
-                {/* Option 1: Direct UPI (Razorpay) */}
+                {/* Option 1: Direct UPI (Razorpay) — eligible strictly by financialOps & gateway availability, independent of wallet balance */}
                 <button
                   type="button"
                   id="checkout-method-upi"
-                  onClick={() => gatewayConfig.isConfigured && setPaymentMethod('upi')}
-                  disabled={isProcessing || !gatewayConfig.isConfigured}
+                  onClick={() => gatewayEligible && setPaymentMethod('upi')}
+                  disabled={isProcessing || !gatewayEligible}
                   className={`p-3 rounded-xl border text-left transition-all relative ${
-                    !gatewayConfig.isConfigured
+                    !gatewayEligible
                       ? 'opacity-40 cursor-not-allowed bg-white/[0.01] border-white/5'
                       : paymentMethod === 'upi'
                       ? 'bg-purple-950/40 border-[#7A56D6] shadow-sm shadow-[#7A56D6]/30'
                       : 'bg-white/[0.02] border-white/10 hover:border-white/20'
                   }`}
-                  aria-disabled={!gatewayConfig.isConfigured}
-                  title={!gatewayConfig.isConfigured ? 'Payment Gateway Pending Configuration' : undefined}
+                  aria-disabled={!gatewayEligible}
+                  title={
+                    !financialOpsAllowed
+                      ? 'Financial Operations Paused'
+                      : !gatewayEligible
+                      ? 'UPI Gateway Temporarily Unavailable'
+                      : undefined
+                  }
                 >
-                  {gatewayConfig.isConfigured ? (
+                  {gatewayEligible ? (
                     <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-800/40 block w-fit mb-1.5">
                       Recommended
                     </span>
                   ) : (
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400/80 bg-amber-950/40 px-1.5 py-0.5 rounded border border-amber-800/30 block w-fit mb-1.5">
-                      Disabled
+                      {!financialOpsAllowed ? 'Paused' : 'Unavailable'}
                     </span>
                   )}
                   <span className="text-xs font-bold text-white block">UPI Gateway</span>
                   <span className="text-[11px] text-gray-400 block mt-0.5">
-                    {gatewayConfig.isConfigured ? 'GPay, PhonePe, Paytm, QR' : 'Gateway Unavailable'}
+                    {gatewayEligible
+                      ? 'GPay, PhonePe, Paytm, QR'
+                      : !financialOpsAllowed
+                      ? 'Financial Operations Paused'
+                      : 'UPI Gateway Temporarily Unavailable'}
                   </span>
                 </button>
 
-                {/* Option 2: Internal Wallet */}
+                {/* Option 2: Internal Wallet — disabled independently when wallet balance is insufficient */}
                 <button
                   type="button"
                   id="checkout-method-wallet"
-                  onClick={() =>
-                    gatewayConfig.financialOperationsEnabled !== false && setPaymentMethod('wallet')
-                  }
-                  disabled={isProcessing || gatewayConfig.financialOperationsEnabled === false}
+                  onClick={() => walletEligible && setPaymentMethod('wallet')}
+                  disabled={isProcessing || !walletEligible}
                   className={`p-3 rounded-xl border text-left transition-all ${
-                    gatewayConfig.financialOperationsEnabled === false
+                    !walletEligible
                       ? 'opacity-40 cursor-not-allowed bg-white/[0.01] border-white/5'
                       : paymentMethod === 'wallet'
                       ? 'bg-purple-950/40 border-[#7A56D6] shadow-sm shadow-[#7A56D6]/30'
                       : 'bg-white/[0.02] border-white/10 hover:border-white/20'
                   }`}
+                  aria-disabled={!walletEligible}
+                  title={
+                    !financialOpsAllowed
+                      ? 'Financial Operations Paused'
+                      : !isSufficientWalletBalance
+                      ? 'Insufficient Wallet Funds'
+                      : undefined
+                  }
                 >
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block mb-1.5">
-                    Internal Wallet
-                  </span>
+                  {!financialOpsAllowed || gatewayConfig.walletAvailable === false ? (
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400/80 bg-amber-950/40 px-1.5 py-0.5 rounded border border-amber-800/30 block w-fit mb-1.5">
+                      Paused
+                    </span>
+                  ) : !isSufficientWalletBalance ? (
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-rose-300 bg-rose-950/50 px-1.5 py-0.5 rounded border border-rose-800/40 block w-fit mb-1.5">
+                      Insufficient Funds
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block mb-1.5">
+                      Internal Wallet
+                    </span>
+                  )}
                   <span className="text-xs font-bold text-white block">Balance</span>
                   <span className="text-[11px] text-gray-400 block mt-0.5">
-                    ₹{currentWalletBalance.toFixed(2)}
+                    ₹{topUp.availableWalletBalance.toFixed(2)}
+                    {!isSufficientWalletBalance && financialOpsAllowed
+                      ? ` (Need ₹${topUp.requiredAmount.toFixed(2)} more)`
+                      : ''}
                   </span>
                 </button>
               </div>
             </div>
 
+            {/* Insufficient Wallet Balance & Add Money Workflow */}
+            {!isSufficientWalletBalance && (
+              <div
+                id="wallet-shortfall-panel"
+                className="p-3.5 rounded-xl bg-black/40 border border-amber-800/40 mb-5 text-xs space-y-2.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-amber-300">Insufficient Wallet Funds</span>
+                  <span className="text-[11px] text-gray-400">
+                    {gatewayEligible
+                      ? 'Pay directly with UPI or top up wallet'
+                      : 'Wallet top-up currently unavailable'}
+                  </span>
+                </div>
+
+                <div className="p-2.5 rounded-lg bg-white/[0.02] border border-white/5 space-y-1 text-[11px]">
+                  <div className="flex items-center justify-between text-gray-400">
+                    <span>Available Wallet Balance</span>
+                    <span className="font-semibold text-white">
+                      ₹{topUp.availableWalletBalance.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-gray-400">
+                    <span>Plan Cost</span>
+                    <span className="font-semibold text-white">₹{topUp.planPrice.toFixed(2)}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-amber-300 pt-1 border-t border-white/5 font-semibold">
+                    <span>Additional Amount Required</span>
+                    <span>₹{topUp.requiredAmount.toFixed(2)}</span>
+                  </div>
+                </div>
+
+                {topUp.isBelowMinimumDeposit && (
+                  <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                    Additional shortfall (₹{topUp.requiredAmount.toFixed(2)}) is below the minimum gateway deposit of ₹{topUp.minDepositAmount.toFixed(2)}. Deposit amount will pre-fill to the ₹{topUp.minDepositAmount.toFixed(2)} minimum.
+                  </p>
+                )}
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-0.5">
+                  <Button
+                    id="add-money-to-wallet-btn"
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleAddMoneyToWallet}
+                    disabled={!addMoneyAllowed || isProcessing}
+                    className="w-full sm:w-auto text-xs border-purple-700/60 text-purple-200 hover:bg-purple-900/40"
+                  >
+                    {addMoneyButtonLabel}
+                  </Button>
+                  {!addMoneyAllowed && !isConfigLoading && (
+                    <span className="text-[11px] text-amber-300/80">
+                      {!financialOpsAllowed
+                        ? 'Financial Operations Paused'
+                        : 'UPI Gateway Temporarily Unavailable'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* UPI Details Box */}
-            {paymentMethod === 'upi' && gatewayConfig.isConfigured && (
-              <div className="p-3.5 rounded-xl bg-purple-950/20 border border-purple-900/30 mb-5 text-xs text-gray-300 space-y-2">
+            {paymentMethod === 'upi' && gatewayEligible && (
+              <div className="p-3.5 rounded-xl bg-purple-950/20 border border-purple-900/30 mb-5 text-xs text-gray-300 space-y-2.5">
                 <div className="flex items-center gap-2 text-purple-300 font-semibold">
                   <svg className="w-4 h-4 text-[#7A56D6]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
                   </svg>
-                  <span>Instant UPI Activation</span>
+                  <span>Direct UPI Gateway Payment (Zero Wallet Deduction)</span>
+                </div>
+                <div className="p-2.5 rounded-lg bg-black/30 border border-white/5 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between text-gray-300">
+                    <span>Direct Gateway Payment</span>
+                    <span className="font-bold text-white">₹{planPrice.toFixed(2)}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-gray-400">
+                    <span>Wallet Deduction</span>
+                    <span className="font-semibold text-emerald-400">₹0.00</span>
+                  </div>
+                  <div className="flex items-center justify-between text-gray-400 pt-1 border-t border-white/5">
+                    <span>Wallet Balance After Purchase</span>
+                    <span className="font-semibold text-gray-200">₹{currentWalletBalance.toFixed(2)}</span>
+                  </div>
                 </div>
                 <p className="text-[11px] text-gray-400 leading-relaxed">
-                  You can pay via PhonePe, Google Pay, Paytm, or scan the dynamic UPI QR code. No wallet deduction or wallet balance required.
+                  Pay directly via PhonePe, Google Pay, Paytm, or UPI QR. No wallet deposit or deduction required.
                 </p>
-                <div className="flex flex-wrap gap-1.5 pt-1">
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
                   <span className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-[10px] text-gray-300">
                     PhonePe
                   </span>
@@ -557,13 +832,13 @@ export function PurchaseConfirmationModal({
                 </div>
                 {!isSufficientWalletBalance && (
                   <p className="text-[11px] text-amber-300 pt-1">
-                    {gatewayConfig.isConfigured ? (
+                    {gatewayEligible ? (
                       <>
-                        Tip: Switch to <strong>UPI Gateway</strong> to pay directly without depositing into your wallet.
+                        Insufficient wallet funds. Select <strong>UPI Gateway</strong> above to pay directly without depositing into your wallet.
                       </>
                     ) : (
                       <>
-                        Insufficient balance. Please deposit funds into your internal wallet to activate this plan.
+                        Insufficient wallet balance ({`₹${currentWalletBalance.toFixed(2)}`}) for this plan ({formattedInrPrice}).
                       </>
                     )}
                   </p>
@@ -589,7 +864,7 @@ export function PurchaseConfirmationModal({
                   onClick={handleUpiCheckout}
                   variant="primary"
                   size="md"
-                  disabled={isProcessing || !gatewayConfig.isConfigured}
+                  disabled={isProcessing || !gatewayEligible}
                   className="w-full sm:w-auto"
                 >
                   {isProcessing ? (
@@ -600,10 +875,8 @@ export function PurchaseConfirmationModal({
                       </svg>
                       {statusMessage || 'Processing...'}
                     </span>
-                  ) : !gatewayConfig.isConfigured ? (
-                    'Payment Gateway Pending Configuration'
                   ) : (
-                    `Pay ${formattedInrPrice} via UPI`
+                    upiButtonLabel
                   )}
                 </Button>
               ) : (
@@ -612,11 +885,7 @@ export function PurchaseConfirmationModal({
                   onClick={handleWalletPurchase}
                   variant="primary"
                   size="md"
-                  disabled={
-                    !isSufficientWalletBalance ||
-                    isProcessing ||
-                    gatewayConfig.financialOperationsEnabled === false
-                  }
+                  disabled={isProcessing || !walletEligible}
                   className="w-full sm:w-auto"
                 >
                   {isProcessing ? (
@@ -627,10 +896,8 @@ export function PurchaseConfirmationModal({
                       </svg>
                       Deploying...
                     </span>
-                  ) : gatewayConfig.financialOperationsEnabled === false ? (
-                    'Financial Operations Paused'
                   ) : (
-                    `Pay from Wallet (${formattedInrPrice})`
+                    walletButtonLabel
                   )}
                 </Button>
               )}

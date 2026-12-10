@@ -10,7 +10,11 @@ import {
   updatePlan as updatePlanService,
   togglePlanStatus as togglePlanStatusService,
 } from '../services/planService.js';
-import { calculatePlanMetrics, fromPaise } from '../utils/planCalculations.js';
+import {
+  calculatePlanMetrics,
+  formatDailyPercentageDisplay,
+  fromPaise,
+} from '../utils/planCalculations.js';
 import {
   getPostedDailyEarningsByUser,
   resolveSubscriptionEarningTerms,
@@ -19,16 +23,20 @@ import {
 const enrichPlan = (p) => {
   if (!p) return null;
   const doc = p.toObject ? p.toObject() : { ...p };
-  const metrics = calculatePlanMetrics(doc.price, doc.durationDays, doc.dailyRoiRate);
+  const metrics = calculatePlanMetrics(doc);
   return {
     ...doc,
     dailyRoiRate: metrics.dailyRoiRate,
     dailyPercentage: metrics.dailyPercentage,
+    dailyPercentageDisplay: metrics.dailyPercentageDisplay,
+    dailyPercentageExact: metrics.dailyPercentageExact,
     dailyAmount: metrics.dailyAmount,
     dailyAmountPaise: metrics.dailyAmountPaise,
     illustrativeTotal: metrics.illustrativeTotal,
+    illustrativeTotalPaise: metrics.illustrativeTotalPaise,
     principal: metrics.principal,
     totalWithPrincipal: metrics.totalWithPrincipal,
+    totalWithPrincipalPaise: metrics.totalWithPrincipalPaise,
     riskDisclosure: metrics.disclosure,
   };
 };
@@ -158,10 +166,14 @@ export const getMyActivePlans = async (req, res, next) => {
       const cumulativeEarning = fromPaise(postedPaiseByPlan.get(String(doc._id)) || 0);
       const endMs = doc.endDate ? new Date(doc.endDate).getTime() : nowMs;
       const remainingDays = Math.max(0, Math.ceil((endMs - nowMs) / 86400000));
+      const durationDays = Number(doc.durationDays) || 30;
       return {
         ...doc,
         dailyEarningAmount: dailyEarning,
         dailyEarning,
+        dailyEarningPaise: terms.dailyAmountPaise,
+        dailyPercentageDisplay: formatDailyPercentageDisplay(terms.approvedDailyRate * 100),
+        illustrativeTotal: fromPaise(terms.dailyAmountPaise * durationDays),
         cumulativeEarning,
         totalVerifiedEarning: cumulativeEarning,
         remainingDays,
@@ -184,7 +196,8 @@ export const getMyActivePlans = async (req, res, next) => {
  */
 export const createPlan = async (req, res, next) => {
   try {
-    const plan = await createPlanService(req.body);
+    const rawPlan = await createPlanService(req.body);
+    const plan = enrichPlan(rawPlan);
 
     return res.status(201).json({
       success: true,
@@ -217,7 +230,8 @@ export const createPlan = async (req, res, next) => {
  */
 export const getAdminPlans = async (req, res, next) => {
   try {
-    const plans = await getAllPlansAdmin();
+    const rawPlans = await getAllPlansAdmin();
+    const plans = (Array.isArray(rawPlans) ? rawPlans : []).map(enrichPlan);
 
     return res.status(200).json({
       success: true,
@@ -245,7 +259,8 @@ export const getAdminPlanById = async (req, res, next) => {
       });
     }
 
-    const plan = await getPlanByIdAdmin(id);
+    const rawPlan = await getPlanByIdAdmin(id);
+    const plan = enrichPlan(rawPlan);
 
     return res.status(200).json({
       success: true,
@@ -280,7 +295,8 @@ export const updatePlan = async (req, res, next) => {
       });
     }
 
-    const plan = await updatePlanService(id, req.body);
+    const rawPlan = await updatePlanService(id, req.body);
+    const plan = enrichPlan(rawPlan);
 
     return res.status(200).json({
       success: true,

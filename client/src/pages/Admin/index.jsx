@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { planService } from '../../services';
 import { Container, Button, Card } from '../../components/common';
 import { AdminPlanFormModal } from './AdminPlanFormModal';
+import { calculatePlanMetrics } from '../../utils/planCalculations';
 
 export function AdminPlansPage() {
   const [plans, setPlans] = useState([]);
@@ -450,12 +451,26 @@ export function AdminPlansPage() {
 
                         {/* Daily ROI */}
                         <td className="py-4 px-4 whitespace-nowrap">
-                          <span className="font-semibold text-emerald-400">
-                            {(Number(plan.dailyRoiRate || 0) * 100).toFixed(2)}%
-                          </span>
-                          <span className="text-[10px] text-gray-400 block">
-                            ≈ ₹{((Number(plan.price || 0) * Number(plan.dailyRoiRate || 0))).toFixed(2)}/day
-                          </span>
+                          {(() => {
+                            const m = calculatePlanMetrics(
+                              plan.price,
+                              plan.durationDays || 30,
+                              plan.dailyRoiRate ?? 0,
+                              plan.dailyAmountPaise
+                            );
+                            const pctDisplay = plan.dailyPercentageDisplay ?? m.dailyPercentageDisplay;
+                            const amt = Number(plan.dailyAmount ?? m.dailyAmount);
+                            return (
+                              <>
+                                <span className="font-semibold text-emerald-400">
+                                  +{pctDisplay}% / day
+                                </span>
+                                <span className="text-[10px] text-gray-400 block">
+                                  ₹{amt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / day
+                                </span>
+                              </>
+                            );
+                          })()}
                         </td>
 
                         {/* Hash Rate */}

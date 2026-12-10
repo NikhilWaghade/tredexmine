@@ -204,9 +204,9 @@ export function ReferralsPage() {
                             <div className="font-extrabold text-white text-base sm:text-lg">
                               {formatINR(tier.planAmount)}
                             </div>
-                            {tier.name && (
+                            {(tier.planName || tier.name) && (
                               <span className="text-[11px] font-medium text-purple-300/80 uppercase tracking-wide">
-                                {tier.name} Plan
+                                {tier.planName || tier.name} Plan
                               </span>
                             )}
                           </div>
@@ -231,12 +231,17 @@ export function ReferralsPage() {
             </div>
 
             {/* Note under table */}
-            <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between text-[11px] text-gray-400 gap-2">
-              <span className="flex items-center gap-1.5">
-                <span className="text-purple-400 font-bold">•</span>
-                Rewards are calculated authoritatively and credited to your wallet balance immediately upon payment verification.
-              </span>
-              <span className="text-purple-400 font-medium">Verified & Ledger Protected</span>
+            <div className="mt-4 flex flex-col gap-1.5 text-[11px] text-gray-400">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  <span className="text-purple-400 font-bold">•</span>
+                  Rewards are calculated authoritatively and credited to your wallet balance immediately upon payment verification.
+                </span>
+                <span className="text-purple-400 font-medium">Verified & Ledger Protected</span>
+              </div>
+              <div className="text-amber-300/80">
+                • Note: The ₹10,000 tier does not currently carry a referral reward and requires separate business approval.
+              </div>
             </div>
           </div>
         </div>
@@ -414,10 +419,13 @@ export function ReferralsPage() {
             <span className="text-xs font-medium text-gray-400 uppercase tracking-wider">Pending Rewards</span>
             <div className="mt-2 flex items-baseline gap-2">
               <span className="text-2xl sm:text-3xl font-extrabold text-amber-400">
-                {loading ? '—' : summary?.pendingRewards ?? 0}
+                {loading ? '—' : summary?.pendingRewardsCount ?? summary?.pendingRewards ?? 0}
               </span>
               <span className="text-xs text-amber-300/80">Awaiting Plan</span>
             </div>
+            <span className="text-[11px] text-gray-400 mt-1">
+              Pending balance: {formatINR(summary?.pendingAmount ?? 0)} (not withdrawable)
+            </span>
           </Card>
 
           <Card className="p-5 bg-[#0f0920] border-emerald-900/30 flex flex-col justify-between shadow-lg shadow-emerald-950/20">
@@ -477,9 +485,10 @@ export function ReferralsPage() {
                     <tr>
                       <th className="py-3 px-4 font-semibold">User</th>
                       <th className="py-3 px-4 font-semibold">Registered Date</th>
+                      <th className="py-3 px-4 font-semibold">Eligible Plan</th>
                       <th className="py-3 px-4 font-semibold">Activity Status</th>
                       <th className="py-3 px-4 font-semibold">Reward Status</th>
-                      <th className="py-3 px-4 font-semibold">Reward</th>
+                      <th className="py-3 px-4 font-semibold">Reward & Ref</th>
                       <th className="py-3 px-4 font-semibold">Credited Date</th>
                     </tr>
                   </thead>
@@ -494,6 +503,18 @@ export function ReferralsPage() {
                         </td>
                         <td className="py-3.5 px-4 text-gray-400 text-xs">
                           {formatDate(item.registeredAt)}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-purple-200">
+                          {item.qualifyingPlanName ? (
+                            <div>
+                              <span className="font-semibold">{item.qualifyingPlanName}</span>
+                              {item.qualifyingPlanAmount ? (
+                                <span className="text-gray-400 ml-1">({formatINR(item.qualifyingPlanAmount)})</span>
+                              ) : null}
+                            </div>
+                          ) : (
+                            <span className="text-gray-500">—</span>
+                          )}
                         </td>
                         <td className="py-3.5 px-4">
                           <span
@@ -519,7 +540,12 @@ export function ReferralsPage() {
                         </td>
                         <td className="py-3.5 px-4 font-semibold">
                           {item.rewardStatus === 'CREDITED' ? (
-                            <span className="text-emerald-400 font-bold">+{formatINR(item.rewardAmount)}</span>
+                            <div>
+                              <span className="text-emerald-400 font-bold block">+{formatINR(item.rewardAmount)}</span>
+                              {item.transactionReference && (
+                                <span className="text-[10px] font-mono text-gray-400">{item.transactionReference}</span>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-gray-500">₹0</span>
                           )}
@@ -567,6 +593,21 @@ export function ReferralsPage() {
                         <span>Credited: </span>
                         <span className="text-gray-200">{formatDate(item.creditedAt)}</span>
                       </div>
+                      {item.qualifyingPlanName && (
+                        <div>
+                          <span>Plan: </span>
+                          <span className="text-purple-200">
+                            {item.qualifyingPlanName}
+                            {item.qualifyingPlanAmount ? ` (${formatINR(item.qualifyingPlanAmount)})` : ''}
+                          </span>
+                        </div>
+                      )}
+                      {item.transactionReference && (
+                        <div>
+                          <span>Ref: </span>
+                          <span className="font-mono text-gray-300">{item.transactionReference}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}

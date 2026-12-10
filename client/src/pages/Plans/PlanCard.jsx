@@ -10,7 +10,8 @@ export function PlanCard({
   const metrics = calculatePlanMetrics(
     plan.price,
     plan.durationDays || 30,
-    plan.dailyRoiRate ?? 0
+    plan.dailyRoiRate ?? 0,
+    plan.dailyAmountPaise
   );
   const priceFormatted = Number(plan.price).toLocaleString('en-IN');
   const dailyAmountFormatted = Number(
@@ -19,8 +20,11 @@ export function PlanCard({
   const totalReturnFormatted = Number(
     plan.illustrativeTotal ?? metrics.illustrativeTotal
   ).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const dailyPercentValue = plan.dailyPercentage ?? metrics.dailyPercentage;
-  const hasApprovedRate = Number(metrics.dailyRoiRate) > 0;
+  const dailyPercentDisplay =
+    plan.dailyPercentageDisplay ??
+    metrics.dailyPercentageDisplay ??
+    Number(plan.dailyPercentage ?? metrics.dailyPercentage).toFixed(2);
+  const hasApprovedRate = Number(metrics.dailyRoiRate) > 0 || Number(metrics.dailyAmountPaise) > 0;
 
   return (
     <Card
@@ -72,7 +76,7 @@ export function PlanCard({
           {hasApprovedRate ? (
             <div className="text-right">
               <span className="text-xs font-bold text-emerald-400 block">
-                +{Number(dailyPercentValue).toFixed(2)}% / day
+                +{dailyPercentDisplay}% / day
               </span>
               <span className="text-[11px] font-semibold text-purple-300">
                 ₹{dailyAmountFormatted} / day

@@ -13,10 +13,39 @@ let connectionPromise = null;
 export const REQUIRED_INTEGRITY_INDEXES = Object.freeze([
   { collection: 'deposits', key: { depositReference: 1 }, unique: true, label: 'deposits.depositReference (unique)' },
   { collection: 'deposits', key: { utr: 1 }, unique: true, requireSparseOrPartial: true, label: 'deposits.utr (unique, sparse/partial)' },
-  { collection: 'deposits', key: { paymentId: 1 }, unique: true, requirePartial: true, label: 'deposits.paymentId (unique, partialFilterExpression)' },
-  { collection: 'deposits', key: { user: 1, idempotencyKey: 1 }, unique: true, requirePartial: true, label: 'deposits.{user,idempotencyKey} (unique, partialFilterExpression)' },
+  {
+    collection: 'deposits',
+    key: { paymentId: 1 },
+    unique: true,
+    requirePartial: true,
+    partialFilterExpression: { paymentId: { $gt: '' } },
+    label: 'deposits.paymentId (unique, partialFilterExpression)',
+  },
+  {
+    collection: 'deposits',
+    key: { user: 1, idempotencyKey: 1 },
+    unique: true,
+    requirePartial: true,
+    partialFilterExpression: { idempotencyKey: { $gt: '' } },
+    label: 'deposits.{user,idempotencyKey} (unique, partialFilterExpression)',
+  },
   { collection: 'payments', key: { orderId: 1 }, unique: true, label: 'payments.orderId (unique)' },
-  { collection: 'payments', key: { paymentId: 1 }, unique: true, requireSparseOrPartial: true, label: 'payments.paymentId (unique, partial/sparse)' },
+  {
+    collection: 'payments',
+    key: { paymentId: 1 },
+    unique: true,
+    requireSparseOrPartial: true,
+    partialFilterExpression: { paymentId: { $gt: '' } },
+    label: 'payments.paymentId (unique, partial/sparse)',
+  },
+  {
+    collection: 'payments',
+    key: { user: 1, idempotencyKey: 1 },
+    unique: true,
+    requirePartial: true,
+    partialFilterExpression: { idempotencyKey: { $gt: '' } },
+    label: 'payments.{user,idempotencyKey} (unique, partialFilterExpression)',
+  },
   { collection: 'transactions', key: { reference: 1 }, unique: true, requireSparseOrPartial: true, label: 'transactions.reference (unique, sparse/partial)' },
   { collection: 'webhookevents', key: { provider: 1, eventId: 1 }, unique: true, label: 'webhookevents.{provider,eventId} (unique)' },
   { collection: 'wallets', key: { user: 1 }, unique: true, label: 'wallets.user (unique)' },
@@ -26,12 +55,14 @@ export const REQUIRED_INTEGRITY_INDEXES = Object.freeze([
   { collection: 'dailyearnings', key: { userPlan: 1, earningDate: 1 }, unique: true, label: 'dailyearnings.{userPlan,earningDate} (unique)' },
   { collection: 'referralrewards', key: { referredUser: 1 }, unique: true, label: 'referralrewards.referredUser (unique)' },
   { collection: 'referralrewards', key: { reference: 1 }, unique: true, label: 'referralrewards.reference (unique)' },
+  { collection: 'gatewaypaymentclaims', key: { paymentId: 1 }, unique: true, label: 'gatewaypaymentclaims.paymentId (unique)' },
 ]);
 
 let integrityIndexState = {
   checked: false,
   verified: true,
   missingOrInvalid: [],
+  coexistingNonUniqueIndexes: [],
   checkedAt: null,
   lastError: null,
 };
@@ -44,9 +75,68 @@ const keysMatch = (actualKey, expectedKey) => {
   return expectedEntries.every(([k, v], i) => actualEntries[i][0] === k && actualEntries[i][1] === v);
 };
 
+const canonicalizeFilter = (value) => {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeFilter);
+  }
+  if (value && typeof value === 'object') {
+    return Object.keys(value)
+      .sort()
+      .reduce((acc, k) => {
+        acc[k] = canonicalizeFilter(value[k]);
+        return acc;
+      }, {});
+  }
+  return value;
+};
+
+const partialFiltersMatch = (actualFilter, expectedFilter) =>
+  JSON.stringify(canonicalizeFilter(actualFilter || null)) ===
+  JSON.stringify(canonicalizeFilter(expectedFilter || null));
+
+const evaluateIndexCandidate = (candidate, spec) => {
+  if (!candidate) return 'MISSING_INDEX';
+  if (spec.unique && candidate.unique !== true) {
+    return 'INDEX_NOT_UNIQUE';
+  }
+  if (spec.requirePartial && !candidate.partialFilterExpression) {
+    return 'MISSING_PARTIAL_FILTER_EXPRESSION';
+  }
+  if (
+    spec.partialFilterExpression &&
+    candidate.partialFilterExpression &&
+    !partialFiltersMatch(candidate.partialFilterExpression, spec.partialFilterExpression)
+  ) {
+    return 'INVALID_PARTIAL_FILTER_EXPRESSION';
+  }
+  if (
+    spec.partialFilterExpression &&
+    !spec.requireSparseOrPartial &&
+    !candidate.partialFilterExpression
+  ) {
+    return 'MISSING_PARTIAL_FILTER_EXPRESSION';
+  }
+  if (spec.requireSparseOrPartial) {
+    if (!candidate.sparse && !candidate.partialFilterExpression) {
+      return 'MISSING_SPARSE_OR_PARTIAL_OPTION';
+    }
+    // If the candidate uses partialFilterExpression instead of sparse and spec defines expected expression, validate it
+    if (
+      !candidate.sparse &&
+      candidate.partialFilterExpression &&
+      spec.partialFilterExpression &&
+      !partialFiltersMatch(candidate.partialFilterExpression, spec.partialFilterExpression)
+    ) {
+      return 'INVALID_PARTIAL_FILTER_EXPRESSION';
+    }
+  }
+  return null;
+};
+
 export const getIntegrityIndexStatus = () => ({
   ...integrityIndexState,
   missingOrInvalid: [...integrityIndexState.missingOrInvalid],
+  coexistingNonUniqueIndexes: [...(integrityIndexState.coexistingNonUniqueIndexes || [])],
 });
 
 export const isIntegrityIndexesReady = () => {
@@ -59,6 +149,7 @@ export const resetIntegrityIndexStatus = () => {
     checked: false,
     verified: true,
     missingOrInvalid: [],
+    coexistingNonUniqueIndexes: [],
     checkedAt: null,
     lastError: null,
   };
@@ -66,7 +157,9 @@ export const resetIntegrityIndexStatus = () => {
 
 /**
  * Verify all required financial uniqueness indexes on an active MongoDB connection.
- * Fails closed (marks integrity verified = false) when any required index is missing or non-unique.
+ * Evaluates ALL indexes matching each key specification so coexisting legacy non-unique
+ * indexes do not mask valid unique partial/sparse indexes, while enforcing full option
+ * and partialFilterExpression semantics fail-closed.
  *
  * @param {Object} [params]
  * @param {mongoose.Mongoose|mongoose.Connection} [params.conn=mongoose]
@@ -85,6 +178,7 @@ export const verifyRequiredIntegrityIndexes = async ({
   }
 
   const missingOrInvalid = [];
+  const coexistingNonUniqueIndexes = [];
   const indexesByCollection = new Map();
 
   for (const spec of specs) {
@@ -110,8 +204,8 @@ export const verifyRequiredIntegrityIndexes = async ({
 
     if (existing === null) continue;
 
-    const matched = existing.find((idx) => keysMatch(idx.key, spec.key));
-    if (!matched) {
+    const candidates = existing.filter((idx) => keysMatch(idx.key, spec.key));
+    if (candidates.length === 0) {
       missingOrInvalid.push({
         collection: spec.collection,
         label: spec.label,
@@ -120,43 +214,55 @@ export const verifyRequiredIntegrityIndexes = async ({
       continue;
     }
 
-    if (spec.unique && matched.unique !== true) {
-      missingOrInvalid.push({
-        collection: spec.collection,
-        label: spec.label,
-        indexName: matched.name,
-        reason: 'INDEX_NOT_UNIQUE',
-      });
+    const evaluations = candidates.map((candidate) => ({
+      candidate,
+      failureReason: evaluateIndexCandidate(candidate, spec),
+    }));
+
+    const validEntry = evaluations.find((entry) => entry.failureReason === null);
+
+    if (validEntry) {
+      // Valid unique index exists; note any redundant non-unique coexisting indexes for admin diagnostics
+      for (const entry of evaluations) {
+        if (entry.candidate.name !== validEntry.candidate.name && entry.candidate.unique !== true) {
+          coexistingNonUniqueIndexes.push({
+            collection: spec.collection,
+            label: spec.label,
+            validIndexName: validEntry.candidate.name,
+            redundantIndexName: entry.candidate.name,
+          });
+        }
+      }
       continue;
     }
 
-    if (spec.requirePartial && !matched.partialFilterExpression) {
-      missingOrInvalid.push({
-        collection: spec.collection,
-        label: spec.label,
-        indexName: matched.name,
-        reason: 'MISSING_PARTIAL_FILTER_EXPRESSION',
-      });
-      continue;
-    }
-
-    if (spec.requireSparseOrPartial && !matched.sparse && !matched.partialFilterExpression) {
-      missingOrInvalid.push({
-        collection: spec.collection,
-        label: spec.label,
-        indexName: matched.name,
-        reason: 'MISSING_SPARSE_OR_PARTIAL_OPTION',
-      });
-    }
+    // Prioritize specific partial/sparse errors when a unique candidate exists with misconfigured options
+    const uniqueCandidateFailure = evaluations.find((e) => e.candidate.unique === true);
+    const chosenFailure = uniqueCandidateFailure || evaluations[0];
+    missingOrInvalid.push({
+      collection: spec.collection,
+      label: spec.label,
+      indexName: chosenFailure.candidate.name,
+      reason: chosenFailure.failureReason,
+    });
   }
 
   integrityIndexState = {
     checked: true,
     verified: missingOrInvalid.length === 0,
     missingOrInvalid,
+    coexistingNonUniqueIndexes,
     checkedAt: new Date(),
     lastError: missingOrInvalid.length > 0 ? 'REQUIRED_INTEGRITY_INDEXES_MISSING' : null,
   };
+
+  if (coexistingNonUniqueIndexes.length > 0) {
+    console.warn(
+      `[MongoDB] Coexisting redundant non-unique indexes detected alongside valid unique indexes: ${coexistingNonUniqueIndexes
+        .map((c) => `${c.collection}.${c.redundantIndexName} (satisfied by ${c.validIndexName})`)
+        .join(', ')}`
+    );
+  }
 
   if (!integrityIndexState.verified) {
     console.error(
@@ -324,7 +430,7 @@ export const validateDurabilityPolicy = (
  *
  * @returns {Promise<mongoose.Mongoose>}
  */
-export const connectDB = async () => {
+export const connectDB = async (connectOverrides = {}) => {
   const uri =
     process.env.MONGODB_URI || 'mongodb://localhost:27017/treadexmine';
 
@@ -364,9 +470,18 @@ export const connectDB = async () => {
     // In production, disable implicit Mongoose autoIndex so conflicting Atlas indexes
     // never crash server startup; verifyRequiredIntegrityIndexes() enforces readiness fail-closed.
     const isProd = process.env.NODE_ENV === 'production';
-    const connectOptions = isProd
+    const baseOptions = isProd
       ? { ...options, autoIndex: process.env.MONGO_AUTO_INDEX === 'true' }
       : options;
+    const connectOptions = {
+      ...baseOptions,
+      ...(typeof connectOverrides.autoIndex === 'boolean'
+        ? { autoIndex: connectOverrides.autoIndex }
+        : {}),
+      ...(typeof connectOverrides.autoCreate === 'boolean'
+        ? { autoCreate: connectOverrides.autoCreate }
+        : {}),
+    };
 
     // Defer connect invocation so synchronous errors are also caught.
     pendingConnection = Promise.resolve()

@@ -8,6 +8,7 @@ import { Payment } from '../models/Payment.js';
 import { ReferralReward } from '../models/ReferralReward.js';
 import { WebhookEvent } from '../models/WebhookEvent.js';
 import { Transaction } from '../models/Transaction.js';
+import { getIntegrityIndexStatus } from '../config/db.js';
 
 /**
  * Admin Service - Aggregates system metrics, user rosters, investments, wallets,
@@ -209,6 +210,7 @@ export const getAdminOverviewMetrics = async (adminUser = null) => {
       totalRewardedCount: totalReferralRewardsCount,
       totalRewardedAmount: totalReferralRewardsAmount,
     },
+    integrityIndexStatus: getIntegrityIndexStatus(),
     adminProfile,
   };
 };
