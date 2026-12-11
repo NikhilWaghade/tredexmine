@@ -180,6 +180,85 @@ export const calculateWalletTopUpRequirement = (
   };
 };
 
+export const resolveAvailabilityNotice = (gatewayConfig = {}) => {
+  const reason = gatewayConfig?.unavailableReason || null;
+  const serverMessage = gatewayConfig?.unavailableMessage || '';
+  const financialOpsEnabled = gatewayConfig?.financialOperationsEnabled !== false;
+  const gatewayAvailable =
+    financialOpsEnabled &&
+    Boolean(gatewayConfig?.gatewayAvailable ?? gatewayConfig?.isConfigured);
+
+  if (!financialOpsEnabled || reason === 'INTEGRITY_INDEXES_MISSING' || reason === 'FINANCIAL_OPERATIONS_DISABLED') {
+    if (reason === 'INTEGRITY_INDEXES_MISSING') {
+      return {
+        reason: 'INTEGRITY_INDEXES_MISSING',
+        category: 'integrity_failure',
+        title: 'Financial Operations Paused — Database Integrity Verification Failed',
+        badge: 'Integrity Check Failed',
+        description:
+          serverMessage ||
+          'Payments are temporarily unavailable because required database integrity indexes failed verification.',
+      };
+    }
+    if (reason === 'SERVICE_UNAVAILABLE' || reason === 'CONFIG_LOAD_FAILED') {
+      return {
+        reason,
+        category: 'network_error',
+        title: 'Service Temporarily Unavailable',
+        badge: 'Unavailable',
+        description:
+          serverMessage ||
+          'Payments are temporarily unavailable. Please try again later or contact support.',
+      };
+    }
+    return {
+      reason: reason || 'FINANCIAL_OPERATIONS_DISABLED',
+      category: 'maintenance',
+      title: 'Financial Operations Paused (Maintenance Mode)',
+      badge: 'Paused',
+      description:
+        serverMessage ||
+        'Financial operations are currently paused pending operational activation.',
+    };
+  }
+
+  if (!gatewayAvailable) {
+    if (reason === 'GATEWAY_MODE_MISMATCH') {
+      return {
+        reason: 'GATEWAY_MODE_MISMATCH',
+        category: 'gateway_mode_mismatch',
+        title: 'UPI Gateway Unavailable (Environment Mode Mismatch)',
+        badge: 'Mode Mismatch',
+        description:
+          serverMessage ||
+          'Live Razorpay credentials cannot be used in sandbox/development mode. Configure rzp_test_ credentials.',
+      };
+    }
+    if (reason === 'SERVICE_UNAVAILABLE' || reason === 'CONFIG_LOAD_FAILED') {
+      return {
+        reason,
+        category: 'network_error',
+        title: 'Unable to Verify Gateway Availability',
+        badge: 'Network Error',
+        description:
+          serverMessage ||
+          'Network or API error occurred while checking gateway status. Please retry.',
+      };
+    }
+    return {
+      reason: reason || 'GATEWAY_UNCONFIGURED',
+      category: 'gateway_unavailable',
+      title: 'Payment Gateway Unavailable',
+      badge: 'Offline',
+      description:
+        serverMessage ||
+        'Online UPI gateway is temporarily unavailable. You can use your internal wallet if sufficient funds are available.',
+    };
+  }
+
+  return null;
+};
+
 /**
  * Derive independent checkout payment-method availability across all 5 states (A-E).
  */
@@ -197,6 +276,7 @@ export const deriveCheckoutAvailability = ({
     financialOpsAllowed && gatewayConfig?.walletAvailable !== false;
   const walletEligible = walletAvailable && topUp.isSufficientWalletBalance;
   const addMoneyAllowed = financialOpsAllowed && gatewayEligible;
+  const availabilityNotice = resolveAvailabilityNotice(gatewayConfig);
 
   let checkoutStateMode = 'STATE_D_WALLET_INSUFFICIENT_GATEWAY_UNAVAILABLE';
   if (!financialOpsAllowed) {
@@ -239,6 +319,7 @@ export const deriveCheckoutAvailability = ({
     walletAvailable,
     walletEligible,
     addMoneyAllowed,
+    availabilityNotice,
     checkoutStateMode,
     preferredPaymentMethod,
     upiButtonLabel,
@@ -259,19 +340,28 @@ export const deriveDepositGatewayUiState = ({
     financialOperationsEnabled &&
     Boolean(gatewayConfig?.gatewayAvailable ?? gatewayConfig?.isConfigured);
   const isSandbox = Boolean(gatewayConfig?.isSandbox);
+  const availabilityNotice = resolveAvailabilityNotice(gatewayConfig);
 
   let statusText = 'Razorpay Secure Gateway — Offline';
   let badgeText = 'Offline';
 
   if (!financialOperationsEnabled) {
-    statusText = 'Financial Operations Paused';
-    badgeText = 'Paused';
+    if (gatewayConfig?.unavailableReason === 'INTEGRITY_INDEXES_MISSING') {
+      statusText = 'Financial Operations Paused — Integrity Verification Failed';
+      badgeText = 'Integrity Failed';
+    } else {
+      statusText = 'Financial Operations Paused';
+      badgeText = 'Paused';
+    }
   } else if (gatewayAvailable && isSandbox) {
     statusText = 'Razorpay Sandbox Gateway — Available';
     badgeText = 'Available';
   } else if (gatewayAvailable) {
     statusText = 'Razorpay Secure Gateway — Live Available';
     badgeText = 'Live Available';
+  } else if (gatewayConfig?.unavailableReason === 'GATEWAY_MODE_MISMATCH') {
+    statusText = 'Razorpay Secure Gateway — Offline (Mode Mismatch)';
+    badgeText = 'Mode Mismatch';
   }
 
   return {
@@ -280,6 +370,7 @@ export const deriveDepositGatewayUiState = ({
     isSandbox,
     statusText,
     badgeText,
+    availabilityNotice,
     canSubmitRazorpay: financialOperationsEnabled && gatewayAvailable,
     canSubmitDeposit:
       financialOperationsEnabled && (isDevSimulationAvailable || gatewayAvailable),
@@ -298,6 +389,7 @@ export default {
   formatInrCompact,
   calculatePlanMetrics,
   calculateWalletTopUpRequirement,
+  resolveAvailabilityNotice,
   deriveCheckoutAvailability,
   deriveDepositGatewayUiState,
 };

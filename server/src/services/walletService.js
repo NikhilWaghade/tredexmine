@@ -1766,6 +1766,14 @@ export const createDepositIntent = async (
       error.code = 'ERR_PRODUCTION_BLOCKED';
       throw error;
     }
+    if (!isProduction && razorpayKeyMode === 'live') {
+      const error = new Error(
+        'Live Razorpay credentials (rzp_live_...) are forbidden outside production. Configure rzp_test_ credentials.'
+      );
+      error.statusCode = 403;
+      error.code = 'ERR_LIVE_KEY_IN_SANDBOX';
+      throw error;
+    }
     if (isStaging && (!razorpayTestModeAllowed || razorpayKeyMode !== 'test')) {
       const error = new Error(
         'Staging deposits require RAZORPAY_TEST_MODE_ALLOWED=true and valid rzp_test_ credentials'

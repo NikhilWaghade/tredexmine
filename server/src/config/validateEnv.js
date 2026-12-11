@@ -224,8 +224,28 @@ export const validateProductionEnv = (env = process.env) => {
     }
   }
 
+  // Reject live Razorpay credentials in development immediately so dev runtimes cannot hit live accounts.
+  if (nodeEnv === 'development' || appEnv === 'development') {
+    const devKeyId = String(env?.RAZORPAY_KEY_ID || '').trim();
+    const devKeySecret = String(env?.RAZORPAY_KEY_SECRET || '').trim();
+    if (devKeyId.startsWith('rzp_live_') || devKeySecret.startsWith('rzp_live_')) {
+      errors.push(
+        '[ERR_LIVE_KEY_IN_DEVELOPMENT] Live Razorpay credentials (rzp_live_...) are forbidden in development. Use Razorpay Test Mode (rzp_test_...) keys.'
+      );
+    }
+  }
+
   // Only skip production/staging checks in valid, non-contradictory development or test environments.
-  if (errors.length === 0 && nodeEnv !== PROD && appEnv !== STAGING && appEnv !== PROD) {
+  if (nodeEnv !== PROD && appEnv !== STAGING && appEnv !== PROD) {
+    if (errors.length > 0) {
+      const message = [
+        `[SECURITY ERROR] ${errors.length} environment configuration violation(s) detected. Server startup aborted.`,
+        ...errors.map((e, i) => `  ${i + 1}. ${e}`),
+      ].join('\n');
+      const error = new Error(message);
+      error.code = 'ERR_ENV_INVALID';
+      throw error;
+    }
     return;
   }
 

@@ -4,10 +4,17 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import {
+  sanitizeTestProcessEnv,
+  isDisposableLoopbackMongoUri,
+} from './testPreload.js';
 import { Withdrawal } from '../src/models/Withdrawal.js';
 import { Wallet } from '../src/models/Wallet.js';
 import { Transaction } from '../src/models/Transaction.js';
 import { WebhookEvent } from '../src/models/WebhookEvent.js';
+
+// Immediately enforce hermetic isolation in coordinator process before any test runs
+sanitizeTestProcessEnv(process.env);
 
 /**
  * ============================================================================
@@ -27,22 +34,33 @@ const serverRoot = path.resolve(__dirname, '..');
 // Safety assertion: never allow non-disposable or remote hosts
 const validateSafety = (uri) => {
   if (!uri) throw new Error('Security Error: Empty connection URI');
-  const lower = uri.toLowerCase();
-  if (lower.includes('mongodb.net') || lower.includes('atlas') || lower.includes('prod')) {
-    throw new Error('SECURITY VIOLATION: Execution blocked against remote/production cluster URI');
-  }
-  if (!lower.includes('127.0.0.1') && !lower.includes('localhost')) {
-    throw new Error('SECURITY VIOLATION: Test target must strictly be localhost/127.0.0.1');
+  if (!isDisposableLoopbackMongoUri(uri)) {
+    throw new Error(
+      'SECURITY VIOLATION: Execution blocked — test URI must strictly use mongodb:// on localhost or 127.0.0.1'
+    );
   }
 };
 
-const runCommand = (command, args, env = {}) => {
+export const buildSanitizedIntegrationChildEnv = (baseEnv = process.env, extraEnv = {}) => {
+  const cleanEnv = sanitizeTestProcessEnv({ ...baseEnv });
+  return {
+    ...cleanEnv,
+    ...extraEnv,
+  };
+};
+
+const runCommand = (args, env = {}) => {
   return new Promise((resolve, reject) => {
-    const proc = spawn(command, args, {
+    const childEnv = buildSanitizedIntegrationChildEnv(process.env, env);
+    if (childEnv.MONGODB_TEST_URI) {
+      validateSafety(childEnv.MONGODB_TEST_URI);
+    }
+
+    const proc = spawn(process.execPath, ['--import', './tests/testPreload.js', ...args], {
       cwd: serverRoot,
-      env: { ...process.env, ...env },
+      env: childEnv,
       stdio: 'inherit',
-      shell: true,
+      shell: false,
     });
 
     proc.on('close', (code) => {
@@ -265,15 +283,15 @@ async function main() {
     };
 
     console.log('--- Executing withdrawalRecoverySafety.test.js ---');
-    const exitCode1 = await runCommand('node', ['--test', 'tests/withdrawalRecoverySafety.test.js'], testEnv);
+    const exitCode1 = await runCommand(['--test', 'tests/withdrawalRecoverySafety.test.js'], testEnv);
     assert.strictEqual(exitCode1, 0, `withdrawalRecoverySafety.test.js exited with non-zero code ${exitCode1}`);
 
     console.log('\n--- Executing webhookDeduplication.test.js ---');
-    const exitCode2 = await runCommand('node', ['--test', 'tests/webhookDeduplication.test.js'], testEnv);
+    const exitCode2 = await runCommand(['--test', 'tests/webhookDeduplication.test.js'], testEnv);
     assert.strictEqual(exitCode2, 0, `webhookDeduplication.test.js exited with non-zero code ${exitCode2}`);
 
     console.log('\n--- Executing adminWebhookQuarantine.test.js ---');
-    const exitCode3 = await runCommand('node', ['--test', 'tests/adminWebhookQuarantine.test.js'], testEnv);
+    const exitCode3 = await runCommand(['--test', 'tests/adminWebhookQuarantine.test.js'], testEnv);
     assert.strictEqual(exitCode3, 0, `adminWebhookQuarantine.test.js exited with non-zero code ${exitCode3}`);
 
     console.log('\n================================================================');
@@ -292,7 +310,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('\n[FATAL ERROR]', err.message);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  main().catch((err) => {
+    console.error('\n[FATAL ERROR]', err.message);
+    process.exit(1);
+  });
+}

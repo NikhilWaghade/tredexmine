@@ -240,6 +240,14 @@ export const createPaymentOrder = async (userId, planId, options = {}) => {
     error.code = 'ERR_PRODUCTION_BLOCKED';
     throw error;
   }
+  if (!isProduction && razorpayKeyMode === 'live') {
+    const error = new Error(
+      'Live Razorpay credentials (rzp_live_...) are forbidden outside production. Configure rzp_test_ credentials.'
+    );
+    error.statusCode = 403;
+    error.code = 'ERR_LIVE_KEY_IN_SANDBOX';
+    throw error;
+  }
   if (isStaging && (!razorpayTestModeAllowed || razorpayKeyMode !== 'test')) {
     const error = new Error(
       'Staging plan payments require RAZORPAY_TEST_MODE_ALLOWED=true and valid rzp_test_ credentials'
@@ -2376,7 +2384,7 @@ export const getPaymentConfig = () => {
     ? razorpayKeyMode === 'live'
     : isStaging
       ? razorpayTestModeAllowed && razorpayKeyMode === 'test'
-      : credentialsPresent;
+      : credentialsPresent && razorpayKeyMode !== 'live';
 
   const gatewayAvailable = financialOperationsEnabled && credentialsPresent && keyModeCompatible;
   const walletAvailable = financialOperationsEnabled;
@@ -2395,7 +2403,10 @@ export const getPaymentConfig = () => {
     unavailableMessage = 'Online UPI gateway is temporarily unavailable.';
   } else if (!keyModeCompatible) {
     unavailableReason = 'GATEWAY_MODE_MISMATCH';
-    unavailableMessage = 'Online UPI gateway configuration is unavailable for this deployment environment.';
+    unavailableMessage =
+      !isProduction && razorpayKeyMode === 'live'
+        ? 'Live Razorpay keys are blocked in local development/sandbox mode. Configure Razorpay Test Mode (rzp_test_) credentials.'
+        : 'Online UPI gateway configuration is unavailable for this deployment environment.';
   }
 
   return {
