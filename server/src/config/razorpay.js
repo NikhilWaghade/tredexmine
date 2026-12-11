@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import Razorpay from 'razorpay';
+import { resolveDeploymentEnv } from './validateEnv.js';
 
 /**
  * Razorpay Payment Gateway Configuration and Cryptographic Verification Utilities
  */
 
 let razorpayClient = null;
+let customRazorpayClient = null;
+let cachedCredentialFingerprint = null;
 
 /**
  * Determine if valid, non-placeholder Razorpay credentials are present
@@ -86,22 +89,70 @@ export const getRazorpayKeyMode = (env = process.env) => {
 export const isRazorpayTestMode = (env = process.env) => getRazorpayKeyMode(env) === 'test';
 
 /**
- * Retrieve or initialize the singleton Razorpay API client
+ * Verify active deployment environment and Razorpay Key ID mode compatibility
+ * before returning or instantiating any Razorpay client (cached or mocked).
+ * @param {Object} [env=process.env]
+ * @returns {{ eligible: boolean, reason: string|null, keyMode: string }}
+ */
+const validateRuntimeClientEligibility = (env = process.env) => {
+  const { isProduction, isStaging, razorpayTestModeAllowed } = resolveDeploymentEnv(env);
+  const keyMode = getRazorpayKeyMode(env);
+
+  if (!isProduction && keyMode === 'live') {
+    return { eligible: false, reason: 'LIVE_KEY_IN_NON_PRODUCTION', keyMode };
+  }
+  if (isProduction && keyMode === 'test') {
+    return { eligible: false, reason: 'TEST_KEY_IN_PRODUCTION', keyMode };
+  }
+  if (isStaging && (!razorpayTestModeAllowed || keyMode !== 'test')) {
+    return { eligible: false, reason: 'STAGING_TEST_MODE_MISMATCH', keyMode };
+  }
+
+  return { eligible: true, reason: null, keyMode };
+};
+
+/**
+ * Retrieve or initialize the singleton Razorpay API client.
+ * Always enforces environment, key-mode, and credential compatibility BEFORE
+ * returning any cached client, and invalidates stale clients when credentials change.
  * @returns {Razorpay|null}
  */
 export const getRazorpayInstance = () => {
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
-
-  if (!keyId || !keySecret) {
+  const eligibility = validateRuntimeClientEligibility(process.env);
+  if (!eligibility.eligible) {
+    razorpayClient = null;
+    cachedCredentialFingerprint = null;
     return null;
+  }
+
+  if (customRazorpayClient) {
+    return customRazorpayClient;
+  }
+
+  if (!isRazorpayConfigured()) {
+    razorpayClient = null;
+    cachedCredentialFingerprint = null;
+    return null;
+  }
+
+  const trimmedId = String(process.env.RAZORPAY_KEY_ID).trim();
+  const trimmedSecret = String(process.env.RAZORPAY_KEY_SECRET).trim();
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(`${trimmedId}\0${trimmedSecret}`)
+    .digest('hex');
+
+  if (razorpayClient && cachedCredentialFingerprint !== fingerprint) {
+    razorpayClient = null;
+    cachedCredentialFingerprint = null;
   }
 
   if (!razorpayClient) {
     razorpayClient = new Razorpay({
-      key_id: keyId,
-      key_secret: keySecret,
+      key_id: trimmedId,
+      key_secret: trimmedSecret,
     });
+    cachedCredentialFingerprint = fingerprint;
   }
 
   return razorpayClient;
@@ -112,7 +163,9 @@ export const getRazorpayInstance = () => {
  * @param {Object|null} client
  */
 export const setRazorpayInstance = (client) => {
-  razorpayClient = client;
+  customRazorpayClient = client || null;
+  razorpayClient = null;
+  cachedCredentialFingerprint = null;
 };
 
 /**

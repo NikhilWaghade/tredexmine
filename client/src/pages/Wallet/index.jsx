@@ -1698,27 +1698,47 @@ export function WalletPage() {
 
                 {/* Show Payment Gateway or Financial Operations Pause banner */}
                 {!isDevSimulationAvailable && !gatewayUi.gatewayAvailable && (
-                  <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-600/50 text-amber-300 text-xs mb-6 flex items-center gap-3">
+                  <div
+                    id="wallet-gateway-unavailable-banner"
+                    className="p-4 rounded-xl bg-amber-950/40 border border-amber-600/50 text-amber-300 text-xs mb-6 flex items-center gap-3"
+                  >
                     <span className="text-xl">⚠</span>
                     <div>
-                      <span className="font-bold text-white">
-                        {!gatewayUi.financialOperationsEnabled
-                          ? 'Financial Operations Paused: '
-                          : 'Payment Gateway Offline: '}
+                      <span className="font-bold text-white block mb-0.5">
+                        {gatewayUi.availabilityNotice?.title ||
+                          (!gatewayUi.financialOperationsEnabled
+                            ? 'Financial Operations Paused'
+                            : 'Payment Gateway Offline')}
                       </span>
-                      {!gatewayUi.financialOperationsEnabled
-                        ? gatewayConfig.unavailableMessage ||
-                          'Payments are temporarily unavailable. Please try again later or contact support.'
-                        : (
-                          <>
-                            {gatewayConfig.unavailableMessage ||
-                              'Payments are temporarily unavailable. Please try again later or contact support.'}{' '}
-                            {bankTransferConfig.enabled && bankTransferConfig.bankDetails
-                              ? 'Bank Transfer may still be available if enabled.'
-                              : ''}
-                          </>
-                        )}
+                      <span>
+                        {gatewayUi.availabilityNotice?.description ||
+                          gatewayConfig.unavailableMessage ||
+                          'Payments are temporarily unavailable. Please try again later or contact support.'}{' '}
+                        {gatewayUi.financialOperationsEnabled &&
+                        bankTransferConfig.enabled &&
+                        bankTransferConfig.bankDetails
+                          ? 'Bank Transfer may still be available if enabled.'
+                          : ''}
+                      </span>
                     </div>
+                  </div>
+                )}
+
+                {deposits.some((d) => d.status === 'PENDING_VERIFICATION' || d.status === 'ON_HOLD') && (
+                  <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-700/40 text-amber-200 text-xs mb-6 flex items-center justify-between gap-2">
+                    <span>
+                      <strong>Payment Verification Pending:</strong> You have deposit request(s) awaiting server/finance confirmation.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('history');
+                        setHistorySubTab('deposits');
+                      }}
+                      className="text-amber-300 underline font-semibold whitespace-nowrap"
+                    >
+                      View Status
+                    </button>
                   </div>
                 )}
 

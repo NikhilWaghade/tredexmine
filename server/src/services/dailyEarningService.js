@@ -17,6 +17,16 @@ const DEFAULT_SCHEDULER_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes (idempotent 
 
 let schedulerTimer = null;
 let isSchedulerActive = false;
+let schedulerEpoch = 0;
+
+const isScheduledExecutionPermitted = (options = {}) => {
+  if (!options?._fromScheduler) return true;
+  return (
+    isSchedulerActive &&
+    options._schedulerEpoch === schedulerEpoch &&
+    isSchedulerEnabled('DAILY_EARNINGS_SCHEDULER_ENABLED')
+  );
+};
 
 /**
  * Resolve configured application timezone for business-day earnings.
@@ -218,6 +228,13 @@ export const processDailyEarningForSubscription = async (subscription, options =
     );
     err.statusCode = 503;
     err.code = 'ERR_INTEGRITY_INDEXES_MISSING';
+    throw err;
+  }
+
+  if (!isScheduledExecutionPermitted(options)) {
+    const err = new Error('Daily earnings scheduler is disabled or stopped.');
+    err.statusCode = 503;
+    err.code = 'ERR_SCHEDULER_DISABLED';
     throw err;
   }
 
@@ -708,6 +725,9 @@ export const reconcileSubscriptionMissedEarnings = async (subscription, options 
   let failedCount = 0;
 
   for (const cycle of cycles) {
+    if (!isScheduledExecutionPermitted(options)) {
+      break;
+    }
     try {
       const outcome = await processDailyEarningForSubscription(subscription, {
         earningDate: cycle.earningDate,
@@ -716,6 +736,8 @@ export const reconcileSubscriptionMissedEarnings = async (subscription, options 
         actorId: options.actorId,
         retryPending: options.retryPending,
         dayNumberOverride: cycle.cycleDay,
+        _fromScheduler: options._fromScheduler,
+        _schedulerEpoch: options._schedulerEpoch,
       });
       if (outcome.status === 'posted') postedCount += 1;
       else if (outcome.status === 'already_posted') alreadyPostedCount += 1;
@@ -793,6 +815,20 @@ export const runDailyEarningsBatch = async (options = {}) => {
     throw err;
   }
 
+  if (!isScheduledExecutionPermitted(options)) {
+    return {
+      earningDate: getBusinessDateString(options.now || new Date(), options.timeZone || getConfiguredTimezone()),
+      aborted: true,
+      abortReason: 'SCHEDULER_DISABLED_OR_STOPPED',
+      processed: 0,
+      posted: 0,
+      alreadyPosted: 0,
+      skipped: 0,
+      failed: 0,
+      results: [],
+    };
+  }
+
   if (mongoose.connection?.readyState !== 1 && UserPlan.find === mongoose.Model.find) {
     return {
       earningDate: getBusinessDateString(options.now || new Date(), options.timeZone || getConfiguredTimezone()),
@@ -849,6 +885,12 @@ export const runDailyEarningsBatch = async (options = {}) => {
   };
 
   for (const sub of list) {
+    if (!isScheduledExecutionPermitted(options)) {
+      summary.aborted = true;
+      summary.abortReason = 'SCHEDULER_DISABLED_OR_STOPPED';
+      break;
+    }
+
     if (activeUserIdSet && !activeUserIdSet.has(String(sub.user))) {
       summary.skipped += 1;
       summary.results.push({
@@ -868,12 +910,19 @@ export const runDailyEarningsBatch = async (options = {}) => {
           timeZone,
           actorId: options.actorId,
           retryPending: options.retryPending,
+          _fromScheduler: options._fromScheduler,
+          _schedulerEpoch: options._schedulerEpoch,
         });
         if (outcome.status === 'posted') summary.posted += 1;
         else if (outcome.status === 'already_posted') summary.alreadyPosted += 1;
         else summary.skipped += 1;
         summary.results.push(outcome);
       } catch (err) {
+        if (err?.code === 'ERR_SCHEDULER_DISABLED') {
+          summary.aborted = true;
+          summary.abortReason = 'SCHEDULER_DISABLED_OR_STOPPED';
+          break;
+        }
         summary.failed += 1;
         summary.results.push({
           status: 'failed',
@@ -888,12 +937,19 @@ export const runDailyEarningsBatch = async (options = {}) => {
         timeZone,
         actorId: options.actorId,
         retryPending: options.retryPending,
+        _fromScheduler: options._fromScheduler,
+        _schedulerEpoch: options._schedulerEpoch,
       });
       summary.posted += rec.postedCount;
       summary.alreadyPosted += rec.alreadyPostedCount;
       summary.skipped += rec.skippedCount;
       summary.failed += rec.failedCount;
       summary.results.push(...rec.outcomes);
+      if (!isScheduledExecutionPermitted(options)) {
+        summary.aborted = true;
+        summary.abortReason = 'SCHEDULER_DISABLED_OR_STOPPED';
+        break;
+      }
     }
   }
 
@@ -914,17 +970,44 @@ export const startDailyEarningsScheduler = (options = {}) => {
       DEFAULT_SCHEDULER_INTERVAL_MS
   );
 
+  schedulerEpoch += 1;
+  const activeEpoch = schedulerEpoch;
   isSchedulerActive = true;
 
   const scheduleNext = () => {
-    if (!isSchedulerActive) return;
+    if (
+      !isSchedulerActive ||
+      activeEpoch !== schedulerEpoch ||
+      !isSchedulerEnabled('DAILY_EARNINGS_SCHEDULER_ENABLED')
+    ) {
+      if (activeEpoch === schedulerEpoch) {
+        isSchedulerActive = false;
+      }
+      return;
+    }
     schedulerTimer = setTimeout(async () => {
+      if (
+        !isSchedulerActive ||
+        activeEpoch !== schedulerEpoch ||
+        !isSchedulerEnabled('DAILY_EARNINGS_SCHEDULER_ENABLED')
+      ) {
+        stopDailyEarningsScheduler();
+        return;
+      }
       try {
-        await runDailyEarningsBatch(options);
+        await runDailyEarningsBatch({
+          ...options,
+          _fromScheduler: true,
+          _schedulerEpoch: activeEpoch,
+        });
       } catch (err) {
         console.error('[DailyEarningsScheduler] Unhandled batch error:', err.message);
       } finally {
-        if (isSchedulerActive) {
+        if (
+          isSchedulerActive &&
+          activeEpoch === schedulerEpoch &&
+          isSchedulerEnabled('DAILY_EARNINGS_SCHEDULER_ENABLED')
+        ) {
           scheduleNext();
         }
       }
@@ -940,11 +1023,17 @@ export const startDailyEarningsScheduler = (options = {}) => {
 
 export const stopDailyEarningsScheduler = () => {
   isSchedulerActive = false;
+  schedulerEpoch += 1;
   if (schedulerTimer) {
     clearTimeout(schedulerTimer);
     schedulerTimer = null;
   }
 };
+
+export const getDailyEarningsSchedulerState = () => ({
+  isActive: isSchedulerActive,
+  epoch: schedulerEpoch,
+});
 
 export const isDailyEarningsSchedulerRunning = () => isSchedulerActive;
 

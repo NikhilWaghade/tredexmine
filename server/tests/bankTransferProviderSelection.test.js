@@ -12,7 +12,7 @@ import { Transaction } from '../src/models/Transaction.js';
 import { AuditLog } from '../src/models/AuditLog.js';
 import { generateAccessToken } from '../src/utils/tokenService.js';
 import { getBankTransferConfig } from '../src/config/bankTransferConfig.js';
-import { getRazorpayInstance } from '../src/config/razorpay.js';
+import { getRazorpayInstance, setRazorpayInstance } from '../src/config/razorpay.js';
 import { validateAuthCsrf } from '../src/middleware/csrfProtection.js';
 
 describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression Tests', () => {
@@ -109,54 +109,54 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
     origAuditLogCreate = AuditLog.create;
 
     const rzpOrders = new Map();
-    const rzpInstance = getRazorpayInstance();
-    if (rzpInstance?.orders) {
-      origRzpOrdersCreate = rzpInstance.orders.create;
-      rzpInstance.orders.create = async ({ amount, currency = 'INR', notes = {} }) => {
-        const order = {
-          id: `order_rzp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          amount,
-          currency,
-          notes,
-          status: 'created',
-        };
-        rzpOrders.set(order.id, order);
-        return order;
-      };
-      rzpInstance.orders.fetch = async (orderId) =>
-        rzpOrders.get(orderId) || { id: orderId, amount: 75000, currency: 'INR', status: 'paid' };
-      rzpInstance.orders.fetchPayments = async (orderId) => ({
-        entity: 'collection',
-        count: 1,
-        items: [
-          {
-            id: `pay_mock_${orderId}`,
-            order_id: orderId,
-            amount: rzpOrders.get(orderId)?.amount ?? 75000,
-            currency: rzpOrders.get(orderId)?.currency ?? 'INR',
-            notes: rzpOrders.get(orderId)?.notes ?? {},
+    setRazorpayInstance({
+      orders: {
+        create: async ({ amount, currency = 'INR', notes = {} }) => {
+          const order = {
+            id: `order_rzp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            amount,
+            currency,
+            notes,
+            status: 'created',
+          };
+          rzpOrders.set(order.id, order);
+          return order;
+        },
+        fetch: async (orderId) =>
+          rzpOrders.get(orderId) || { id: orderId, amount: 75000, currency: 'INR', status: 'paid' },
+        fetchPayments: async (orderId) => ({
+          entity: 'collection',
+          count: 1,
+          items: [
+            {
+              id: `pay_mock_${orderId}`,
+              order_id: orderId,
+              amount: rzpOrders.get(orderId)?.amount ?? 75000,
+              currency: rzpOrders.get(orderId)?.currency ?? 'INR',
+              notes: rzpOrders.get(orderId)?.notes ?? {},
+              status: 'captured',
+              captured: true,
+              amount_refunded: 0,
+            },
+          ],
+        }),
+      },
+      payments: {
+        fetch: async (paymentId) => {
+          const recentOrder = Array.from(rzpOrders.values()).pop();
+          return {
+            id: paymentId,
+            order_id: recentOrder?.id || 'order_rzp_mock',
+            amount: recentOrder?.amount ?? 75000,
+            currency: recentOrder?.currency ?? 'INR',
+            notes: recentOrder?.notes ?? {},
             status: 'captured',
             captured: true,
             amount_refunded: 0,
-          },
-        ],
-      });
-    }
-    if (rzpInstance?.payments) {
-      rzpInstance.payments.fetch = async (paymentId) => {
-        const recentOrder = Array.from(rzpOrders.values()).pop();
-        return {
-          id: paymentId,
-          order_id: recentOrder?.id || 'order_rzp_mock',
-          amount: recentOrder?.amount ?? 75000,
-          currency: recentOrder?.currency ?? 'INR',
-          notes: recentOrder?.notes ?? {},
-          status: 'captured',
-          captured: true,
-          amount_refunded: 0,
-        };
-      };
-    }
+          };
+        },
+      },
+    });
 
     await new Promise((resolve) => {
       server = app.listen(0, '127.0.0.1', () => {
@@ -181,10 +181,7 @@ describe('Deposit Provider Selection, Bank Transfer Config & Payment Regression 
     Transaction.findOneAndUpdate = origTransactionFindOneAndUpdate;
     AuditLog.create = origAuditLogCreate;
 
-    const rzpInstance = getRazorpayInstance();
-    if (rzpInstance?.orders && origRzpOrdersCreate) {
-      rzpInstance.orders.create = origRzpOrdersCreate;
-    }
+    setRazorpayInstance(null);
 
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];

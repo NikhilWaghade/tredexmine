@@ -41,6 +41,7 @@ import { GatewayPaymentClaim } from '../src/models/GatewayPaymentClaim.js';
 
 import {
   calculateWalletTopUpRequirement,
+  resolveAvailabilityNotice,
   deriveCheckoutAvailability,
   deriveDepositGatewayUiState,
 } from '../../client/src/utils/planCalculations.js';
@@ -625,5 +626,108 @@ describe('Wallet Deposit Gateway, Add Money Shortfall & Independent Checkout Sta
       restoreEnv();
       if (replSet) await replSet.stop();
     }
+  });
+
+  it('5. Enforces financial availability reason codes cleanly and blocks rzp_live_ keys outside production', async () => {
+    // 5a. All backend unavailability reason codes map to distinct UI explanations
+    const maint = resolveAvailabilityNotice({
+      financialOperationsEnabled: false,
+      unavailableReason: 'FINANCIAL_OPERATIONS_DISABLED',
+    });
+    assert.strictEqual(maint.category, 'maintenance');
+    assert.match(maint.title, /Maintenance Mode/);
+
+    const dbFail = resolveAvailabilityNotice({
+      financialOperationsEnabled: false,
+      unavailableReason: 'INTEGRITY_INDEXES_MISSING',
+    });
+    assert.strictEqual(dbFail.category, 'integrity_failure');
+    assert.match(dbFail.title, /Database Integrity Verification Failed/);
+
+    const modeMismatch = resolveAvailabilityNotice({
+      financialOperationsEnabled: true,
+      gatewayAvailable: false,
+      unavailableReason: 'GATEWAY_MODE_MISMATCH',
+    });
+    assert.strictEqual(modeMismatch.category, 'gateway_mode_mismatch');
+    assert.match(modeMismatch.title, /Mode Mismatch/);
+
+    const unconfigured = resolveAvailabilityNotice({
+      financialOperationsEnabled: true,
+      gatewayAvailable: false,
+      unavailableReason: 'GATEWAY_UNCONFIGURED',
+    });
+    assert.strictEqual(unconfigured.category, 'gateway_unavailable');
+
+    const netErr = resolveAvailabilityNotice({
+      financialOperationsEnabled: false,
+      unavailableReason: 'SERVICE_UNAVAILABLE',
+    });
+    assert.strictEqual(netErr.category, 'network_error');
+
+    // 5b. Zero-balance wallet in ready sandbox still keeps Direct UPI Gateway enabled
+    const zeroDirectState = deriveCheckoutAvailability({
+      gatewayConfig: {
+        financialOperationsEnabled: true,
+        gatewayAvailable: true,
+        walletAvailable: true,
+        isConfigured: true,
+        isSandbox: true,
+      },
+      planPrice: 500,
+      walletBalance: 0,
+    });
+    assert.strictEqual(zeroDirectState.gatewayEligible, true);
+    assert.strictEqual(zeroDirectState.walletEligible, false);
+    assert.strictEqual(zeroDirectState.upiButtonLabel, 'Pay ₹500 with UPI');
+    assert.strictEqual(zeroDirectState.addMoneyButtonLabel, 'Add ₹500 to Wallet');
+
+    // 5c. Live Razorpay key (rzp_live_) in development fails closed with GATEWAY_MODE_MISMATCH
+    resetIntegrityIndexStatus();
+    process.env.NODE_ENV = 'development';
+    process.env.APP_ENV = 'development';
+    process.env.FINANCIAL_OPERATIONS_ENABLED = 'true';
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_blockedInDevKey999';
+    process.env.RAZORPAY_KEY_SECRET = 'live_secret_blocked_999';
+
+    const devLiveCfg = getPaymentConfig();
+    assert.strictEqual(devLiveCfg.financialOperationsEnabled, true);
+    assert.strictEqual(devLiveCfg.gatewayAvailable, false);
+    assert.strictEqual(devLiveCfg.isConfigured, false);
+    assert.strictEqual(devLiveCfg.unavailableReason, 'GATEWAY_MODE_MISMATCH');
+
+    await assert.rejects(
+      () => createPaymentOrder(new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()),
+      (err) => err.statusCode === 403 && err.code === 'ERR_LIVE_KEY_IN_SANDBOX'
+    );
+
+    const fakeUserId = new mongoose.Types.ObjectId();
+    const origFindWallet = Wallet.findOne;
+    const origFindDeposit = Deposit.findOne;
+    Wallet.findOne = async () => ({ _id: new mongoose.Types.ObjectId(), user: fakeUserId, balance: 0 });
+    Deposit.findOne = async () => null;
+    try {
+      await assert.rejects(
+        () =>
+          createDepositIntent(fakeUserId, {
+            amount: 500,
+            provider: 'razorpay',
+            idempotencyKey: 'dev_live_block_1',
+          }),
+        (err) => err.statusCode === 403 && err.code === 'ERR_LIVE_KEY_IN_SANDBOX'
+      );
+    } finally {
+      Wallet.findOne = origFindWallet;
+      Deposit.findOne = origFindDeposit;
+    }
+
+    // 5d. Explicit FINANCIAL_OPERATIONS_ENABLED=false in development pauses operations
+    process.env.FINANCIAL_OPERATIONS_ENABLED = 'false';
+    const pausedCfg = getPaymentConfig();
+    assert.strictEqual(pausedCfg.financialOperationsFlagEnabled, false);
+    assert.strictEqual(pausedCfg.financialOperationsEnabled, false);
+    assert.strictEqual(pausedCfg.gatewayAvailable, false);
+    assert.strictEqual(pausedCfg.walletAvailable, false);
+    assert.strictEqual(pausedCfg.unavailableReason, 'FINANCIAL_OPERATIONS_DISABLED');
   });
 });

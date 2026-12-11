@@ -138,6 +138,7 @@ export function PurchaseConfirmationModal({
     gatewayEligible,
     walletEligible,
     addMoneyAllowed,
+    availabilityNotice,
     upiButtonLabel,
     walletButtonLabel,
     addMoneyButtonLabel,
@@ -594,16 +595,18 @@ export function PurchaseConfirmationModal({
                 </svg>
                 <div className="flex-1">
                   <span className="font-semibold block mb-0.5">
-                    {!financialOpsAllowed
-                      ? 'Financial Operations Paused'
-                      : 'UPI Gateway Temporarily Unavailable'}
+                    {availabilityNotice?.title ||
+                      (!financialOpsAllowed
+                        ? 'Financial Operations Paused'
+                        : 'UPI Gateway Temporarily Unavailable')}
                   </span>
                   <span className="text-amber-300/80 leading-relaxed">
-                    {!financialOpsAllowed
-                      ? gatewayConfig.unavailableMessage ||
-                        'Plan purchases and online payments are currently paused pending operational activation.'
-                      : gatewayConfig.unavailableMessage ||
-                        'Online UPI checkout is temporarily unavailable. Please try again later or use your internal wallet if sufficient funds are available.'}
+                    {availabilityNotice?.description ||
+                      (!financialOpsAllowed
+                        ? gatewayConfig.unavailableMessage ||
+                          'Plan purchases and online payments are currently paused pending operational activation.'
+                        : gatewayConfig.unavailableMessage ||
+                          'Online UPI checkout is temporarily unavailable. Please try again later or use your internal wallet if sufficient funds are available.')}
                   </span>
                 </div>
               </div>
@@ -755,9 +758,10 @@ export function PurchaseConfirmationModal({
                   </Button>
                   {!addMoneyAllowed && !isConfigLoading && (
                     <span className="text-[11px] text-amber-300/80">
-                      {!financialOpsAllowed
-                        ? 'Financial Operations Paused'
-                        : 'UPI Gateway Temporarily Unavailable'}
+                      {availabilityNotice?.title ||
+                        (!financialOpsAllowed
+                          ? 'Financial Operations Paused'
+                          : 'UPI Gateway Temporarily Unavailable')}
                     </span>
                   )}
                 </div>
