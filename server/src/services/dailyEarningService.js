@@ -144,7 +144,12 @@ export const evaluateSubscriptionEligibility = (subscription, options = {}) => {
   }
 
   const endMs = subscription.endDate ? new Date(subscription.endDate).getTime() : null;
-  if (endMs !== null && !Number.isNaN(endMs) && endMs <= now.getTime()) {
+  if (
+    !options.allowMaturedPreExpiryCycle &&
+    endMs !== null &&
+    !Number.isNaN(endMs) &&
+    endMs <= now.getTime()
+  ) {
     return {
       eligible: false,
       reason: 'subscription_expired',
@@ -246,6 +251,7 @@ export const processDailyEarningForSubscription = async (subscription, options =
     earningDate,
     now,
     timeZone,
+    allowMaturedPreExpiryCycle: options.allowMaturedPreExpiryCycle === true,
   });
 
   if (!eligibility.eligible) {
@@ -736,6 +742,7 @@ export const reconcileSubscriptionMissedEarnings = async (subscription, options 
         actorId: options.actorId,
         retryPending: options.retryPending,
         dayNumberOverride: cycle.cycleDay,
+        allowMaturedPreExpiryCycle: true,
         _fromScheduler: options._fromScheduler,
         _schedulerEpoch: options._schedulerEpoch,
       });
@@ -847,17 +854,8 @@ export const runDailyEarningsBatch = async (options = {}) => {
   const earningDate = explicitDate || getBusinessDateString(now, timeZone);
   const batchSize = Math.min(500, Math.max(1, parseInt(options.batchSize, 10) || DEFAULT_BATCH_SIZE));
 
-  // Transition expired active subscriptions before scanning eligible active ones
-  if (typeof UserPlan.updateMany === 'function' && (mongoose.connection?.readyState === 1 || UserPlan.updateMany !== mongoose.Model.updateMany)) {
-    await UserPlan.updateMany(
-      { status: 'active', endDate: { $lte: now } },
-      { $set: { status: 'completed' } }
-    );
-  }
-
   let query = UserPlan.find({
     status: 'active',
-    endDate: { $gt: now },
   });
   if (typeof query?.limit === 'function') {
     query = query.limit(batchSize);
@@ -953,7 +951,155 @@ export const runDailyEarningsBatch = async (options = {}) => {
     }
   }
 
+  // Transition expired active subscriptions AFTER settling any missed pre-expiry cycles
+  if (
+    typeof UserPlan.updateMany === 'function' &&
+    (mongoose.connection?.readyState === 1 || UserPlan.updateMany !== mongoose.Model.updateMany)
+  ) {
+    await UserPlan.updateMany(
+      { status: 'active', endDate: { $lte: now } },
+      { $set: { status: 'completed' } }
+    );
+  }
+
   return summary;
+};
+
+/**
+ * Strictly read-only reconciliation preview for eligible missed daily earning dates.
+ * Performs ZERO writes to UserPlan, DailyEarning, Wallet, Transaction, or AuditLog.
+ *
+ * @param {Object} [options]
+ * @param {Date|string} [options.now]
+ * @param {string} [options.timeZone]
+ * @param {Array<string>} [options.targetDates] - Optional filter (e.g. ['2026-12-11', '2026-12-12'])
+ * @param {Array<Object>} [options.subscriptions] - Optional in-memory subscriptions
+ * @param {Array<Object>} [options.existingDailyEarnings] - Optional in-memory DailyEarning rows
+ * @param {Set<string>} [options.activeUserIds] - Optional in-memory active User IDs
+ * @returns {Promise<Object>}
+ */
+export const previewDailyEarningsReconciliation = async (options = {}) => {
+  const now = options.now instanceof Date ? options.now : new Date(options.now || Date.now());
+  const timeZone = options.timeZone || getConfiguredTimezone();
+  const targetDateSet =
+    Array.isArray(options.targetDates) && options.targetDates.length > 0
+      ? new Set(options.targetDates.map((d) => String(d).trim()))
+      : null;
+
+  const list = Array.isArray(options.subscriptions)
+    ? options.subscriptions
+    : await UserPlan.find({ status: 'active' });
+
+  let activeUserIdSet = options.activeUserIds instanceof Set ? options.activeUserIds : null;
+  if (!activeUserIdSet && mongoose.connection?.readyState === 1 && list.length > 0) {
+    const userIds = [...new Set(list.map((s) => s.user).filter(Boolean))];
+    const existingUsers = await User.find({ _id: { $in: userIds }, isActive: { $ne: false } }).select('_id');
+    activeUserIdSet = new Set(existingUsers.map((u) => String(u._id)));
+  }
+
+  const allDeRows = Array.isArray(options.existingDailyEarnings)
+    ? options.existingDailyEarnings
+    : mongoose.connection?.readyState === 1 || DailyEarning.find !== mongoose.Model.find
+      ? await DailyEarning.find({
+          userPlan: { $in: list.map((s) => s._id).filter(Boolean) },
+        })
+      : [];
+
+  const deBySubAndDate = new Map();
+  for (const row of allDeRows) {
+    const k = `${String(row.userPlan)}|${row.earningDate}`;
+    deBySubAndDate.set(k, row);
+  }
+
+  const plansPreview = [];
+  const excludedPlans = [];
+  let totalMissingPaise = 0;
+
+  for (const sub of list) {
+    if (!sub || sub.status !== 'active') {
+      excludedPlans.push({
+        subscriptionId: sub?._id ? String(sub._id) : null,
+        reason: `status_${sub?.status || 'missing'}`,
+      });
+      continue;
+    }
+
+    if (activeUserIdSet && !activeUserIdSet.has(String(sub.user))) {
+      excludedPlans.push({
+        subscriptionId: String(sub._id),
+        reason: 'orphaned_or_inactive_user',
+      });
+      continue;
+    }
+
+    const endMs = sub.endDate ? new Date(sub.endDate).getTime() : null;
+    const isExpired = endMs !== null && !Number.isNaN(endMs) && endMs <= now.getTime();
+    const terms = resolveSubscriptionEarningTerms(sub);
+    const maturedCycles = getEligibleMaturedDatesForSubscription(sub, now, timeZone);
+
+    const eligibleMissingDates = [];
+    const alreadyPostedDates = [];
+    const pendingOrFailedDates = [];
+
+    for (const cycle of maturedCycles) {
+      if (targetDateSet && !targetDateSet.has(cycle.earningDate)) continue;
+      const existing = deBySubAndDate.get(`${String(sub._id)}|${cycle.earningDate}`);
+      if (existing?.status === 'POSTED') {
+        alreadyPostedDates.push({
+          earningDate: cycle.earningDate,
+          cycleDay: cycle.cycleDay,
+          amount: fromPaise(
+            Number.isInteger(existing.amountPaise) ? existing.amountPaise : toPaise(existing.amount)
+          ),
+        });
+      } else if (existing && ['PENDING', 'FAILED'].includes(existing.status)) {
+        pendingOrFailedDates.push({
+          earningDate: cycle.earningDate,
+          cycleDay: cycle.cycleDay,
+          existingStatus: existing.status,
+          amount: terms.dailyAmount,
+        });
+        totalMissingPaise += terms.dailyAmountPaise;
+      } else {
+        eligibleMissingDates.push({
+          earningDate: cycle.earningDate,
+          cycleDay: cycle.cycleDay,
+          maturedAt: cycle.maturedAt,
+          amount: terms.dailyAmount,
+          amountPaise: terms.dailyAmountPaise,
+        });
+        totalMissingPaise += terms.dailyAmountPaise;
+      }
+    }
+
+    const planMissingPaise =
+      (eligibleMissingDates.length + pendingOrFailedDates.length) * terms.dailyAmountPaise;
+
+    plansPreview.push({
+      subscriptionId: String(sub._id),
+      userId: String(sub.user),
+      planName: sub.planName || 'Mining Plan',
+      dailyAmount: terms.dailyAmount,
+      dailyAmountPaise: terms.dailyAmountPaise,
+      isExpiredNow: isExpired,
+      eligibleMissingDates,
+      alreadyPostedDates,
+      pendingOrFailedDates,
+      planMissingAmount: fromPaise(planMissingPaise),
+    });
+  }
+
+  return {
+    readOnly: true,
+    evaluatedAt: now.toISOString(),
+    timeZone,
+    targetDates: targetDateSet ? Array.from(targetDateSet) : null,
+    scannedPlans: list.length,
+    excludedPlans,
+    plansPreview,
+    totalMissingPaise,
+    totalMissingAmount: fromPaise(totalMissingPaise),
+  };
 };
 
 /**
@@ -1018,6 +1164,30 @@ export const startDailyEarningsScheduler = (options = {}) => {
     }
   };
 
+  if (options.runOnStart === true || (process.env.NODE_ENV !== 'test' && options.runOnStart !== false)) {
+    const startupTimer = setTimeout(async () => {
+      if (
+        !isSchedulerActive ||
+        activeEpoch !== schedulerEpoch ||
+        !isSchedulerEnabled('DAILY_EARNINGS_SCHEDULER_ENABLED')
+      ) {
+        return;
+      }
+      try {
+        await runDailyEarningsBatch({
+          ...options,
+          _fromScheduler: true,
+          _schedulerEpoch: activeEpoch,
+        });
+      } catch (err) {
+        console.error('[DailyEarningsScheduler] Startup catch-up error:', err.message);
+      }
+    }, 0);
+    if (typeof startupTimer.unref === 'function') {
+      startupTimer.unref();
+    }
+  }
+
   scheduleNext();
 };
 
@@ -1048,6 +1218,7 @@ export default {
   expireSubscriptionIfEnded,
   processDailyEarningForSubscription,
   runDailyEarningsBatch,
+  previewDailyEarningsReconciliation,
   startDailyEarningsScheduler,
   stopDailyEarningsScheduler,
   isDailyEarningsSchedulerRunning,
