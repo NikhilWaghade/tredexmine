@@ -2,8 +2,9 @@ import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { MongoMemoryServer, MongoMemoryReplSet } from 'mongodb-memory-server';
 import {
   HISTORICAL_UTR_REFERENCE_SCOPE,
   planOrApplyIndexMigration,
@@ -38,6 +39,18 @@ import { Wallet } from '../src/models/Wallet.js';
 import { Transaction } from '../src/models/Transaction.js';
 import { DailyEarning } from '../src/models/DailyEarning.js';
 import { AuditLog } from '../src/models/AuditLog.js';
+import { Deposit } from '../src/models/Deposit.js';
+import { GatewayPaymentClaim } from '../src/models/GatewayPaymentClaim.js';
+import {
+  createDepositIntent,
+  verifyDeposit,
+  processDepositCredit,
+  quarantineHistoricalRecordAudit,
+} from '../src/services/walletService.js';
+import {
+  classifyFinancialRecordProvenance,
+  FINANCIAL_PROVENANCE,
+} from '../src/config/financialProvenance.js';
 
 const cachedBinDir = path.resolve(
   process.cwd(),
@@ -684,6 +697,317 @@ describe('Final Security Remediation & Narrow Index Migration', () => {
       DailyEarning.findOneAndUpdate = origDailyFindOneAndUpdate;
       Transaction.create = origTxCreate;
       AuditLog.create = origAuditCreate;
+    }
+  });
+});
+
+describe('Payment Security Fixes: Concurrency, Provenance & Historical Quarantine', () => {
+  it('Fix 1: resolves concurrent same-deposit verifyDeposit races idempotently on Replica Set while preserving 409 for cross-deposit conflicts', async () => {
+    const replSet = await MongoMemoryReplSet.create({
+      replSet: { count: 1, name: 'rsFix1Test', dbName: 'minetrades_fix1_test' },
+      instanceOpts: [{ launchTimeout: 60000, ...BINARY_OPT }],
+    });
+    const prevEnv = { ...process.env };
+    try {
+      process.env.NODE_ENV = 'test';
+      process.env.APP_ENV = 'test';
+      process.env.FINANCIAL_OPERATIONS_ENABLED = 'true';
+      process.env.RAZORPAY_TEST_MODE_ALLOWED = 'true';
+      process.env.RAZORPAY_KEY_ID = 'rzp_test_fix1_key_id';
+      process.env.RAZORPAY_KEY_SECRET = 'rzp_test_fix1_secret_123456';
+
+      await mongoose.connect(replSet.getUri());
+      await Promise.all([
+        Wallet.init(),
+        Deposit.init(),
+        Transaction.init(),
+        GatewayPaymentClaim.init(),
+      ]);
+      resetIntegrityIndexStatus();
+
+      const userId = new mongoose.Types.ObjectId();
+      await Wallet.create({ user: userId, balance: 0, isTest: true, environment: 'test' });
+
+      const dep1 = await Deposit.create({
+        user: userId,
+        wallet: (await Wallet.findOne({ user: userId }))._id,
+        amount: 500,
+        currency: 'INR',
+        depositReference: 'DEP-FIX1-RACE-001',
+        provider: 'razorpay',
+        orderId: 'order_fix1_race_001',
+        status: 'pending',
+        idempotencyKey: 'key-fix1-race-001',
+        isTest: true,
+        gatewayMode: 'test',
+        environment: 'test',
+      });
+
+      const payId = 'pay_fix1_race_001';
+      setRazorpayInstance({
+        orders: {
+          fetch: async (id) => ({ id, status: 'paid', attempts: 1 }),
+          fetchPayments: async (id) => ({
+            items: [
+              {
+                id: payId,
+                order_id: id,
+                status: 'captured',
+                captured: true,
+                amount: 50000,
+                currency: 'INR',
+                amount_refunded: 0,
+              },
+            ],
+          }),
+        },
+        payments: {
+          fetch: async (pid) => ({
+            id: pid,
+            order_id: 'order_fix1_race_001',
+            status: 'captured',
+            captured: true,
+            amount: 50000,
+            currency: 'INR',
+            amount_refunded: 0,
+            notes: { userId: String(userId) },
+          }),
+        },
+      });
+
+      const sig = crypto
+        .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+        .update(`${dep1.orderId}|${payId}`)
+        .digest('hex');
+
+      // Concurrent same-deposit verifyDeposit race: BOTH must succeed idempotently with 1 credit
+      const [r1, r2] = await Promise.all([
+        verifyDeposit(userId, {
+          depositReference: dep1.depositReference,
+          orderId: dep1.orderId,
+          paymentId: payId,
+          signature: sig,
+        }),
+        verifyDeposit(userId, {
+          depositReference: dep1.depositReference,
+          orderId: dep1.orderId,
+          paymentId: payId,
+          signature: sig,
+        }),
+      ]);
+
+      assert.strictEqual(r1.success, true);
+      assert.strictEqual(r2.success, true);
+      assert.strictEqual([r1, r2].filter((r) => r.isAlreadyVerified === false).length, 1);
+      assert.strictEqual([r1, r2].filter((r) => r.isAlreadyVerified === true).length, 1);
+      assert.strictEqual((await Wallet.findOne({ user: userId })).balance, 500);
+      assert.strictEqual(await Transaction.countDocuments({ reference: dep1.depositReference }), 1);
+      assert.strictEqual(await GatewayPaymentClaim.countDocuments({ paymentId: payId }), 1);
+
+      // Cross-deposit collision with same paymentId MUST still reject with 409 ERR_DUPLICATE_PAYMENT_ID
+      const dep2 = await Deposit.create({
+        user: userId,
+        wallet: (await Wallet.findOne({ user: userId }))._id,
+        amount: 500,
+        currency: 'INR',
+        depositReference: 'DEP-FIX1-COLLIDE-002',
+        provider: 'razorpay',
+        orderId: 'order_fix1_collide_002',
+        status: 'pending',
+        idempotencyKey: 'key-fix1-collide-002',
+        isTest: true,
+        gatewayMode: 'test',
+        environment: 'test',
+      });
+      const sig2 = crypto
+        .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+        .update(`${dep2.orderId}|${payId}`)
+        .digest('hex');
+
+      await assert.rejects(
+        () =>
+          verifyDeposit(userId, {
+            depositReference: dep2.depositReference,
+            orderId: dep2.orderId,
+            paymentId: payId,
+            signature: sig2,
+          }),
+        (err) => err.statusCode === 409 && err.code === 'ERR_DUPLICATE_PAYMENT_ID'
+      );
+
+      // Mismatched second paymentId on already-completed deposit must also reject (409)
+      await assert.rejects(
+        () =>
+          processDepositCredit({
+            deposit: dep1,
+            paymentId: 'pay_fix1_different',
+            effectiveOrderId: dep1.orderId,
+            gatewayPaymentEvidence: {
+              verified: true,
+              paymentId: 'pay_fix1_different',
+              orderId: dep1.orderId,
+              amount: 50000,
+              currency: 'INR',
+              status: 'captured',
+            },
+          }),
+        (err) => err.statusCode === 409 || err.statusCode === 400
+      );
+      assert.strictEqual((await Wallet.findOne({ user: userId })).balance, 500);
+    } finally {
+      setRazorpayInstance(null);
+      await mongoose.disconnect();
+      await replSet.stop();
+      process.env = prevEnv;
+    }
+  });
+
+  it('Fix 2: marks Razorpay TEST deposits isTest=true consistently across development, test, and staging', async () => {
+    const mongod = await MongoMemoryServer.create({
+      instance: { dbName: 'minetrades_fix2_provenance' },
+      ...BINARY_OPT,
+    });
+    const prevEnv = { ...process.env };
+    try {
+      await mongoose.connect(mongod.getUri());
+      await Promise.all([Wallet.init(), Deposit.init()]);
+      resetIntegrityIndexStatus();
+
+      let orderSeq = 0;
+      setRazorpayInstance({
+        orders: {
+          create: async ({ amount, currency, receipt }) => {
+            orderSeq += 1;
+            return { id: `order_test_fix2_${orderSeq}`, amount, currency, receipt, status: 'created' };
+          },
+          all: async () => ({ items: [] }),
+        },
+      });
+
+      const environments = [
+        { nodeEnv: 'development', appEnv: 'development', expectedProv: FINANCIAL_PROVENANCE.VERIFIED_SANDBOX },
+        { nodeEnv: 'test', appEnv: 'test', expectedProv: FINANCIAL_PROVENANCE.VERIFIED_SANDBOX },
+        { nodeEnv: 'production', appEnv: 'staging', expectedProv: FINANCIAL_PROVENANCE.STAGING },
+      ];
+
+      for (const cfg of environments) {
+        process.env.NODE_ENV = cfg.nodeEnv;
+        process.env.APP_ENV = cfg.appEnv;
+        process.env.FINANCIAL_OPERATIONS_ENABLED = 'true';
+        process.env.RAZORPAY_TEST_MODE_ALLOWED = 'true';
+        process.env.RAZORPAY_KEY_ID = 'rzp_test_fix2_key';
+        process.env.RAZORPAY_KEY_SECRET = 'rzp_test_fix2_secret_123456';
+
+        const userId = new mongoose.Types.ObjectId();
+        if (cfg.appEnv === 'staging') {
+          await Wallet.create({ user: userId, balance: 0, isTest: true, environment: 'staging' });
+        } else {
+          await Wallet.create({ user: userId, balance: 0 });
+        }
+
+        const intent = await createDepositIntent(userId, {
+          amount: 200,
+          provider: 'razorpay',
+          idempotencyKey: `fix2-key-${cfg.appEnv}`,
+        });
+
+        assert.strictEqual(intent.isTest, true, `Expected intent.isTest=true in ${cfg.appEnv}`);
+        const depDoc = await Deposit.findOne({ depositReference: intent.depositReference });
+        assert.strictEqual(depDoc.isTest, true);
+        assert.strictEqual(depDoc.gatewayMode, 'test');
+        assert.strictEqual(depDoc.environment, cfg.appEnv);
+        assert.strictEqual(
+          classifyFinancialRecordProvenance(depDoc.toObject(), { kind: 'deposit' }),
+          cfg.expectedProv
+        );
+      }
+    } finally {
+      setRazorpayInstance(null);
+      await mongoose.disconnect();
+      await mongod.stop();
+      process.env = prevEnv;
+    }
+  });
+
+  it('Fix 3: records historical Wallet and UserPlan quarantine in AuditLog without unsupported metadata writes or balance changes', async () => {
+    const mongod = await MongoMemoryServer.create({
+      instance: { dbName: 'minetrades_fix3_quarantine' },
+      ...BINARY_OPT,
+    });
+    try {
+      await mongoose.connect(mongod.getUri());
+      await Promise.all([Wallet.init(), UserPlan.init(), AuditLog.init()]);
+
+      assert.strictEqual(Wallet.schema.path('metadata'), undefined);
+      assert.strictEqual(UserPlan.schema.path('metadata'), undefined);
+
+      const adminId = new mongoose.Types.ObjectId();
+      const missingUserId = new mongoose.Types.ObjectId();
+      const orphanWallet = await Wallet.create({
+        user: missingUserId,
+        balance: 9,
+        planIncome: 9,
+        processedOperations: ['DAILY_EARN:plan1:2026-12-01'],
+      });
+      const orphanPlan = await UserPlan.create({
+        user: missingUserId,
+        plan: new mongoose.Types.ObjectId(),
+        planName: 'Starter Plan',
+        price: 300,
+        durationDays: 30,
+        dailyRoiRate: 0.01,
+        startDate: new Date('2026-11-07T00:00:00Z'),
+        endDate: new Date('2026-12-07T00:00:00Z'),
+        status: 'active',
+        idempotencyKey: 'pay_dev_sim_ord_quarantine_test',
+      });
+
+      const wRes1 = await quarantineHistoricalRecordAudit({
+        entityType: 'Wallet',
+        entityId: orphanWallet._id,
+        operationReference: `ORPHAN-WALLET-${orphanWallet._id}`,
+        performedBy: adminId,
+        reason: 'Orphaned historical wallet retaining INR 9 daily earnings balance for audit',
+        stateBefore: { balance: orphanWallet.balance, planIncome: orphanWallet.planIncome },
+        stateAfter: { balance: orphanWallet.balance, quarantined: true },
+      });
+      const wRes2 = await quarantineHistoricalRecordAudit({
+        entityType: 'Wallet',
+        entityId: orphanWallet._id,
+        operationReference: `ORPHAN-WALLET-${orphanWallet._id}`,
+        performedBy: adminId,
+        reason: 'Orphaned historical wallet retaining INR 9 daily earnings balance for audit',
+        stateBefore: { balance: orphanWallet.balance, planIncome: orphanWallet.planIncome },
+        stateAfter: { balance: orphanWallet.balance, quarantined: true },
+      });
+
+      assert.strictEqual(wRes1.quarantined, true);
+      assert.strictEqual(wRes1.isDuplicate, false);
+      assert.strictEqual(wRes2.isDuplicate, true);
+
+      const pRes1 = await quarantineHistoricalRecordAudit({
+        entityType: 'UserPlan',
+        entityId: orphanPlan._id,
+        operationReference: orphanPlan.idempotencyKey,
+        performedBy: adminId,
+        reason: 'Orphaned historical dev_sim UserPlan quarantined for audit without deletion',
+        stateBefore: { status: orphanPlan.status },
+        stateAfter: { status: orphanPlan.status, quarantined: true },
+      });
+      assert.strictEqual(pRes1.quarantined, true);
+      assert.strictEqual(pRes1.isDuplicate, false);
+
+      // Historical records & INR 9 balance strictly preserved
+      const reloadedWallet = await Wallet.findById(orphanWallet._id).lean();
+      const reloadedPlan = await UserPlan.findById(orphanPlan._id).lean();
+      assert.strictEqual(reloadedWallet.balance, 9);
+      assert.strictEqual(reloadedWallet.metadata, undefined);
+      assert.strictEqual(reloadedPlan.status, 'active');
+      assert.strictEqual(reloadedPlan.metadata, undefined);
+      assert.strictEqual(await AuditLog.countDocuments(), 2);
+    } finally {
+      await mongoose.disconnect();
+      await mongod.stop();
     }
   });
 });

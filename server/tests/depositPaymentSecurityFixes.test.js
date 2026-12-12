@@ -516,7 +516,7 @@ describe('Deposit Payment Security, Idempotency, Uniqueness & Cancellation Tests
     assert.strictEqual(body1.data.amount, 500);
     assert.strictEqual(body1.data.provider, 'razorpay');
     assert.strictEqual(body1.data.status, 'created');
-    assert.strictEqual(body1.data.isTest, false);
+    assert.strictEqual(body1.data.isTest, true);
     assert.strictEqual(body1.data.isIdempotent, false);
     assert.strictEqual(body1.data.keyId, process.env.RAZORPAY_KEY_ID);
     assert.strictEqual(rzpOrderCounter, 1);
