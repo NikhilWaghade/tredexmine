@@ -39,24 +39,27 @@ export function PurchaseConfirmationModal({
 
   // Checkout process states: 'idle' | 'creating_order' | 'gateway_open' | 'verifying' | 'success' | 'error'
   const [checkoutState, setCheckoutState] = useState('idle');
+  const checkoutStateRef = useRef('idle');
+  const setCheckoutStateSynced = (nextState) => {
+    checkoutStateRef.current = nextState;
+    setCheckoutState(nextState);
+  };
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState(null);
   const [activatedData, setActivatedData] = useState(null);
   const planOrderAttemptRef = useRef({ key: null, planId: null });
+  const walletPurchaseAttemptRef = useRef({ key: null, planId: null });
   const inFlightSubmitRef = useRef(false);
 
-  const getOrCreatePlanOrderIdempotencyKey = (targetPlanId) => {
-    if (
-      planOrderAttemptRef.current.key &&
-      planOrderAttemptRef.current.planId === targetPlanId
-    ) {
-      return planOrderAttemptRef.current.key;
+  const getOrCreateAttemptKey = (attemptRef, targetPlanId, prefix) => {
+    if (attemptRef.current.key && attemptRef.current.planId === targetPlanId) {
+      return attemptRef.current.key;
     }
     const nextKey =
       typeof crypto !== 'undefined' && crypto.randomUUID
         ? crypto.randomUUID()
-        : `plan-ord-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-    planOrderAttemptRef.current = { key: nextKey, planId: targetPlanId };
+        : `${prefix}-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    attemptRef.current = { key: nextKey, planId: targetPlanId };
     return nextKey;
   };
 
@@ -206,11 +209,11 @@ export function PurchaseConfirmationModal({
     }
 
     inFlightSubmitRef.current = true;
-    setCheckoutState('creating_order');
+    setCheckoutStateSynced('creating_order');
     setError(null);
     setStatusMessage('Initiating secure gateway order...');
 
-    const idempotencyKey = getOrCreatePlanOrderIdempotencyKey(plan._id);
+    const idempotencyKey = getOrCreateAttemptKey(planOrderAttemptRef, plan._id, 'plan-ord');
 
     try {
       // 1. Call backend order creation endpoint (server enforces MongoDB authoritative price)
@@ -235,7 +238,7 @@ export function PurchaseConfirmationModal({
       }
 
       // 3. Open official Razorpay Checkout modal
-      setCheckoutState('gateway_open');
+      setCheckoutStateSynced('gateway_open');
       setStatusMessage('Complete payment in UPI window / QR code...');
 
       const options = {
@@ -254,7 +257,7 @@ export function PurchaseConfirmationModal({
         },
         handler: async (response) => {
           // 4. Gateway confirmed payment client-side; strictly verify cryptographic signature on server
-          setCheckoutState('verifying');
+          setCheckoutStateSynced('verifying');
           setStatusMessage('Verifying cryptographic signature with server...');
 
           try {
@@ -266,18 +269,18 @@ export function PurchaseConfirmationModal({
 
             if (verifyResponse.success) {
               planOrderAttemptRef.current = { key: null, planId: null };
-              setCheckoutState('success');
+              setCheckoutStateSynced('success');
               setActivatedData(verifyResponse.data);
               // Refresh active subscriptions in parent component
               if (onSuccess) {
                 await onSuccess(verifyResponse);
               }
             } else {
-              setCheckoutState('error');
+              setCheckoutStateSynced('error');
               setError(verifyResponse.message || 'Payment signature verification failed');
             }
           } catch (verifyErr) {
-            setCheckoutState('error');
+            setCheckoutStateSynced('error');
             const errDetail =
               verifyErr.response?.data?.message ||
               verifyErr.message ||
@@ -290,9 +293,12 @@ export function PurchaseConfirmationModal({
         modal: {
           ondismiss: () => {
             inFlightSubmitRef.current = false;
-            if (checkoutState !== 'success' && checkoutState !== 'verifying') {
+            if (
+              checkoutStateRef.current !== 'success' &&
+              checkoutStateRef.current !== 'verifying'
+            ) {
               planOrderAttemptRef.current = { key: null, planId: null };
-              setCheckoutState('idle');
+              setCheckoutStateSynced('idle');
               setStatusMessage('');
               setError('Payment was cancelled. You can retry checkout whenever ready.');
             }
@@ -305,7 +311,7 @@ export function PurchaseConfirmationModal({
       rzpInstance.on('payment.failed', (resp) => {
         inFlightSubmitRef.current = false;
         planOrderAttemptRef.current = { key: null, planId: null };
-        setCheckoutState('error');
+        setCheckoutStateSynced('error');
         const reason =
           resp.error?.description ||
           resp.error?.reason ||
@@ -320,7 +326,7 @@ export function PurchaseConfirmationModal({
       if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
         planOrderAttemptRef.current = { key: null, planId: null };
       }
-      setCheckoutState('error');
+      setCheckoutStateSynced('error');
       if (status === 503) {
         planOrderAttemptRef.current = { key: null, planId: null };
         const friendly503 =
@@ -361,33 +367,35 @@ export function PurchaseConfirmationModal({
     }
 
     inFlightSubmitRef.current = true;
-    setCheckoutState('verifying');
+    setCheckoutStateSynced('verifying');
     setError(null);
     setStatusMessage('Deducting wallet balance & deploying node...');
 
-    const idempotencyKey =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `plan-wallet-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    const idempotencyKey = getOrCreateAttemptKey(
+      walletPurchaseAttemptRef,
+      plan._id,
+      'plan-wallet'
+    );
 
     try {
       const response = await planService.purchasePlan(plan._id, { idempotencyKey });
       if (response.success) {
-        setCheckoutState('success');
+        walletPurchaseAttemptRef.current = { key: null, planId: null };
+        setCheckoutStateSynced('success');
         setActivatedData(response.data);
         if (onSuccess) {
           await onSuccess(response);
         }
       } else {
-        setCheckoutState('error');
+        setCheckoutStateSynced('error');
         setError(response.message || 'Purchase could not be processed');
       }
     } catch (err) {
       const status = err.response?.status;
       if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
-        planOrderAttemptRef.current = { key: null, planId: null };
+        walletPurchaseAttemptRef.current = { key: null, planId: null };
       }
-      setCheckoutState('error');
+      setCheckoutStateSynced('error');
       if (status === 503) {
         planOrderAttemptRef.current = { key: null, planId: null };
         const friendly503 =
