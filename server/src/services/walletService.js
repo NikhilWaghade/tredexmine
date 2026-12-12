@@ -1792,9 +1792,9 @@ export const createDepositIntent = async (
     ensureRazorpayOrderTimeouts(razorpay);
   }
 
-  const isStagingRazorpayTest =
-    selectedProvider === 'razorpay' && isStaging && razorpayKeyMode === 'test';
-  const resolvedIsTest = selectedProvider === 'mock' || isStagingRazorpayTest;
+  const isRazorpayTestDeposit =
+    selectedProvider === 'razorpay' && razorpayKeyMode === 'test';
+  const resolvedIsTest = selectedProvider === 'mock' || isRazorpayTestDeposit;
   const resolvedGatewayMode =
     selectedProvider === 'mock'
       ? 'mock'
@@ -2081,6 +2081,197 @@ export const safeUpdateDepositMetadata = async (depositId, doc, updateFields, op
 };
 
 /**
+ * Helper to resolve a concurrent transaction race during deposit credit safely
+ * outside the aborted transaction session. Returns idempotent success ONLY when
+ * the committed deposit, user, order, paymentId, amount, currency, and ledger credit
+ * match identically; preserves HTTP 409 for cross-deposit conflicts or mismatches.
+ */
+const isConcurrentDepositTxRace = (err) =>
+  Boolean(
+    err?.isGatewayClaimConflict ||
+      err?.code === 'ERR_CONCURRENT_PAYMENT_CLAIM' ||
+      err?.code === 112 ||
+      err?.codeName === 'WriteConflict' ||
+      err?.code === 11000 ||
+      String(err?.message || '').includes('E11000')
+  );
+
+const resolveConcurrentDepositCreditRace = async ({
+  depositId,
+  userId,
+  depositAmount,
+  currency = 'INR',
+  resolvedOrderId = '',
+  effectivePaymentId = '',
+}) => {
+  const normalizedPid = effectivePaymentId ? String(effectivePaymentId).trim() : '';
+  const normalizedOrderId = resolvedOrderId ? String(resolvedOrderId).trim() : '';
+  const expectedPaise = Math.round(Number(depositAmount) * 100);
+  const expectedCurrency = String(currency || 'INR').toUpperCase();
+
+  for (let attempt = 0; attempt < 15; attempt++) {
+    await new Promise((r) => setTimeout(r, 40));
+
+    let latestClaim = null;
+    if (normalizedPid) {
+      latestClaim = await GatewayPaymentClaim.findOne({ paymentId: normalizedPid }).catch(() => null);
+      if (
+        latestClaim &&
+        (latestClaim.entityType !== 'deposit' || String(latestClaim.entityId) !== String(depositId))
+      ) {
+        const dupErr = new Error(
+          `Duplicate payment ID ${normalizedPid}: already claimed by another ${latestClaim.entityType}`
+        );
+        dupErr.statusCode = 409;
+        dupErr.code = 'ERR_DUPLICATE_PAYMENT_ID';
+        throw dupErr;
+      }
+    }
+
+    const latestDeposit = await Deposit.findById(depositId).catch(() => null);
+    if (
+      latestDeposit &&
+      ['completed', 'COMPLETED'].includes(String(latestDeposit.status || ''))
+    ) {
+      const sameUser = String(latestDeposit.user) === String(userId);
+      const latestOrder = String(latestDeposit.orderId || '').trim();
+      const sameOrder = !normalizedOrderId || latestOrder === normalizedOrderId;
+      const latestPid = String(latestDeposit.paymentId || '').trim();
+      const samePayment = normalizedPid ? latestPid === normalizedPid : !latestPid;
+      const sameAmount = Math.round(Number(latestDeposit.amount) * 100) === expectedPaise;
+      const sameCurrency =
+        String(latestDeposit.currency || 'INR').toUpperCase() === expectedCurrency;
+
+      if (!sameUser || !sameOrder || !samePayment || !sameAmount || !sameCurrency) {
+        const conflictErr = new Error(
+          'Duplicate payment ID: deposit verification parameters conflict with completed credit'
+        );
+        conflictErr.statusCode = 409;
+        conflictErr.code = 'ERR_DUPLICATE_PAYMENT_ID';
+        throw conflictErr;
+      }
+
+      const latestTx = await Transaction.findOne({
+        reference: latestDeposit.depositReference,
+      }).catch(() => null);
+      const latestWallet = await safeFindWalletByUser(userId);
+      const hasVerifiedLedger = Boolean(
+        latestTx &&
+          latestTx.status === 'completed' &&
+          Math.round(Number(latestTx.amount) * 100) === expectedPaise
+      );
+      const hasWalletOp = Boolean(
+        latestWallet &&
+          Array.isArray(latestWallet.processedOperations) &&
+          latestWallet.processedOperations.includes(latestDeposit.depositReference)
+      );
+      const claimMatches =
+        !normalizedPid ||
+        !latestClaim ||
+        (latestClaim.entityType === 'deposit' &&
+          String(latestClaim.entityId) === String(depositId));
+
+      if (hasVerifiedLedger && hasWalletOp && claimMatches) {
+        return {
+          success: true,
+          isAlreadyVerified: true,
+          message: 'Deposit transaction has already been credited',
+          deposit: latestDeposit,
+          wallet: {
+            balance: latestWallet.balance,
+          },
+        };
+      }
+    }
+  }
+
+  const conflictOut = new Error(
+    normalizedPid
+      ? `Duplicate payment ID ${normalizedPid}: already claimed by another financial transaction`
+      : 'Concurrent deposit verification conflict could not be resolved'
+  );
+  conflictOut.statusCode = 409;
+  conflictOut.code = 'ERR_DUPLICATE_PAYMENT_ID';
+  throw conflictOut;
+};
+
+/**
+ * Record immutable quarantine evidence in AuditLog for historical Wallet, UserPlan,
+ * Deposit, or Payment records without writing unsupported schema metadata fields
+ * or mutating historical balances. Idempotent per (entityType, entityId, action, operationReference).
+ */
+export const quarantineHistoricalRecordAudit = async ({
+  entityType,
+  entityId,
+  operationReference = '',
+  performedBy,
+  reason,
+  stateBefore = {},
+  stateAfter = {},
+  ipAddress = '',
+  session = null,
+}) => {
+  const actionMap = {
+    Wallet: { action: 'WALLET_HISTORICAL_QUARANTINE', decision: 'QUARANTINE_WALLET' },
+    UserPlan: { action: 'USER_PLAN_HISTORICAL_QUARANTINE', decision: 'QUARANTINE_USER_PLAN' },
+    Deposit: { action: 'DEPOSIT_MISSING_PAYMENT_ID_QUARANTINE', decision: 'QUARANTINE_DEPOSIT' },
+    Payment: { action: 'PAYMENT_REFUND_QUARANTINE', decision: 'QUARANTINE_REFUND' },
+  };
+  const mapping = actionMap[entityType];
+  if (!mapping) {
+    const err = new Error(`Unsupported historical quarantine entityType: ${entityType}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const normalizedRef = operationReference ? String(operationReference).trim() : '';
+  const sessionOpt = session ? { session } : {};
+
+  if (mongoose.connection?.readyState === 1 || AuditLog.findOne !== mongoose.Model.findOne) {
+    const existingQuery = AuditLog.findOne({
+      entityType,
+      entityId,
+      action: mapping.action,
+      ...(normalizedRef ? { operationReference: normalizedRef } : {}),
+    });
+    const existingLog =
+      session && typeof existingQuery?.session === 'function'
+        ? await existingQuery.session(session)
+        : await existingQuery;
+
+    if (existingLog) {
+      return {
+        quarantined: true,
+        isDuplicate: true,
+        auditLog: existingLog,
+      };
+    }
+  }
+
+  const created = await persistAuditLog(
+    {
+      entityType,
+      entityId,
+      ...(normalizedRef ? { operationReference: normalizedRef } : {}),
+      action: mapping.action,
+      performedBy,
+      decision: mapping.decision,
+      reason,
+      stateBefore,
+      stateAfter,
+      ipAddress,
+    },
+    sessionOpt
+  );
+
+  return {
+    quarantined: true,
+    isDuplicate: false,
+    auditLog: Array.isArray(created) ? created[0] : created,
+  };
+};
+
+/**
  * Atomic Single-Winner Deposit Credit Processor
  *
  * Enforces database-backed atomic CAS (Compare-And-Swap) claim on Deposit model.
@@ -2225,6 +2416,40 @@ export const processDepositCredit = async ({
         : await txQuery;
 
     if (existingTx) {
+      let latestDeposit = deposit;
+      if (mongoose.connection?.readyState === 1 || Deposit.findById !== mongoose.Model.findById) {
+        const depQ = Deposit.findById(depositId);
+        const fetchedDep =
+          activeSession && typeof depQ?.session === 'function'
+            ? await depQ.session(activeSession)
+            : await depQ;
+        if (fetchedDep) latestDeposit = fetchedDep;
+      }
+
+      const existingPid = String(latestDeposit?.paymentId || '').trim();
+      const incomingPid = String(effectivePaymentId || '').trim();
+      const existingOrd = String(latestDeposit?.orderId || '').trim();
+      const incomingOrd = String(resolvedOrderId || '').trim();
+      const existingPaise = Math.round(Number(latestDeposit?.amount ?? depositAmount) * 100);
+      const expectedPaise = Math.round(Number(depositAmount) * 100);
+      const existingCur = String(latestDeposit?.currency || 'INR').toUpperCase();
+      const expectedCur = String(deposit.currency || 'INR').toUpperCase();
+
+      if (
+        (existingPid && incomingPid && existingPid !== incomingPid) ||
+        (existingOrd && incomingOrd && existingOrd !== incomingOrd) ||
+        String(latestDeposit?.user || userId) !== String(userId) ||
+        existingPaise !== expectedPaise ||
+        existingCur !== expectedCur
+      ) {
+        const conflictErr = new Error(
+          'Duplicate payment ID: deposit verification parameters conflict with completed credit'
+        );
+        conflictErr.statusCode = 409;
+        conflictErr.code = 'ERR_DUPLICATE_PAYMENT_ID';
+        throw conflictErr;
+      }
+
       if (ownSession && activeSession) {
         await activeSession.commitTransaction();
       }
@@ -2236,15 +2461,14 @@ export const processDepositCredit = async ({
           status: 'completed',
           'metadata.walletCredited': true,
           'metadata.ledgerCreated': true,
-        },
-        sessionOpt
+        }
       );
       const currentWallet = await getWalletByUserId(userId);
       return {
         success: true,
         isAlreadyVerified: true,
         message: 'Deposit transaction has already been credited',
-        deposit,
+        deposit: latestDeposit,
         wallet: {
           balance: currentWallet.balance,
         },
@@ -2262,7 +2486,7 @@ export const processDepositCredit = async ({
           session: activeSession,
         });
       } catch (claimErr) {
-        if (claimErr?.isGatewayClaimConflict) {
+        if (claimErr?.isGatewayClaimConflict && !ownSession) {
           const dupErr = new Error(
             'Duplicate payment ID: this gateway payment has already been linked to another transaction'
           );
@@ -2331,6 +2555,25 @@ export const processDepositCredit = async ({
         existingDeposit &&
         (existingDeposit.status === 'completed' || existingDeposit.status === 'COMPLETED')
       ) {
+        const existingPid = String(existingDeposit.paymentId || '').trim();
+        const incomingPid = String(effectivePaymentId || '').trim();
+        const existingOrd = String(existingDeposit.orderId || '').trim();
+        const incomingOrd = String(resolvedOrderId || '').trim();
+        if (
+          (existingPid && incomingPid && existingPid !== incomingPid) ||
+          (existingOrd && incomingOrd && existingOrd !== incomingOrd) ||
+          String(existingDeposit.user) !== String(userId) ||
+          Math.round(Number(existingDeposit.amount) * 100) !== Math.round(Number(depositAmount) * 100) ||
+          String(existingDeposit.currency || 'INR').toUpperCase() !==
+            String(deposit.currency || 'INR').toUpperCase()
+        ) {
+          const conflictErr = new Error(
+            'Duplicate payment ID: deposit verification parameters conflict with completed credit'
+          );
+          conflictErr.statusCode = 409;
+          conflictErr.code = 'ERR_DUPLICATE_PAYMENT_ID';
+          throw conflictErr;
+        }
         const currentWallet = await getWalletByUserId(userId);
         return {
           success: true,
@@ -2501,11 +2744,29 @@ export const processDepositCredit = async ({
       },
     };
   } catch (error) {
+    const wasOwnSession = ownSession;
     if (ownSession && activeSession) {
       try {
         await activeSession.abortTransaction();
       } catch (_) { }
+      try {
+        await activeSession.endSession();
+      } catch (_) { }
+      activeSession = null;
+      ownSession = false;
     }
+
+    if (wasOwnSession && isConcurrentDepositTxRace(error)) {
+      return resolveConcurrentDepositCreditRace({
+        depositId,
+        userId,
+        depositAmount,
+        currency: deposit.currency || 'INR',
+        resolvedOrderId,
+        effectivePaymentId,
+      });
+    }
+
     throw error;
   } finally {
     if (ownSession && activeSession) {
@@ -6944,6 +7205,7 @@ export default {
   verifyDeposit,
   processDepositCredit,
   reconcileDepositRecord,
+  quarantineHistoricalRecordAudit,
   reconcileWithdrawalRefund,
   auditWalletLedgerIntegrity,
   getDepositsByUserId,
