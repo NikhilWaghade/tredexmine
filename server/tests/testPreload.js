@@ -4,11 +4,13 @@
  * developer's local `server/.env` or inherited production/staging shell variables
  * into isolated automated tests.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const cachedMongoBinDir = path.resolve(__dirname, '../node_modules/.cache/mongodb-memory-server');
 
 export const TEST_DOTENV_DISABLED_PATH = path.resolve(__dirname, '.env.__test_disabled__');
 
@@ -78,6 +80,19 @@ export const sanitizeTestProcessEnv = (env = process.env) => {
 
   if (env.MONGODB_TEST_URI && !isDisposableLoopbackMongoUri(env.MONGODB_TEST_URI)) {
     delete env.MONGODB_TEST_URI;
+  }
+
+  // Reuse an already-cached local MongoDB 8.2.6 binary instead of triggering an 880+ MB download on v12
+  if (!env.MONGOMS_VERSION && !env.MONGOMS_SYSTEM_BINARY && fs.existsSync(cachedMongoBinDir)) {
+    try {
+      const cached826 = fs
+        .readdirSync(cachedMongoBinDir)
+        .find((f) => /^mongod-.*8\.2\.6(\.exe)?$/.test(f));
+      if (cached826) {
+        env.MONGOMS_VERSION = '8.2.6';
+        env.MONGOMS_SYSTEM_BINARY = path.join(cachedMongoBinDir, cached826);
+      }
+    } catch (_) {}
   }
 
   return env;
