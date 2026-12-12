@@ -151,9 +151,7 @@ export const getUserDashboard = async (userId) => {
     }
   }
 
-  // 6. Retrieve verified completed income transactions (for legacy/referral/combined ledger parity)
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-  const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+  // 6. Retrieve verified completed income transactions (using Asia/Kolkata business-date boundaries)
   const incomeTxRegex = /(yield|income|payout|roi|reward|earning|dividend)/i;
 
   let rawIncomeTxs = Transaction.find({
@@ -254,8 +252,8 @@ export const getUserDashboard = async (userId) => {
     (tx) => !tx.reference || !postedTxRefSet.has(tx.reference)
   );
   const nonDailyTodayPaise = nonDailyIncomeTxs.reduce((acc, tx) => {
-    const txDate = new Date(tx.createdAt);
-    if (txDate >= startOfToday && txDate <= endOfToday) {
+    if (!tx.createdAt) return acc;
+    if (getBusinessDateString(new Date(tx.createdAt), timezone) === todayBusinessDate) {
       return acc + toPaise(tx.amount);
     }
     return acc;
@@ -335,6 +333,21 @@ export const getUserDashboard = async (userId) => {
     return Math.min(minDays, p.remainingDays);
   }, null);
 
+  // Compute projected earnings for active plans separately from credited wallet/ledger totals
+  let projectedDailyPaise = 0;
+  let projectedContractualTotalPaise = 0;
+  let projectedRemainingPaise = 0;
+  for (const plan of activePlans) {
+    const dailyPaise = Number.isInteger(plan.dailyEarningPaise)
+      ? plan.dailyEarningPaise
+      : toPaise(plan.dailyEarningAmount || 0);
+    const contractualPaise = dailyPaise * Number(plan.durationDays || 30);
+    const creditedPlanPaise = toPaise(plan.cumulativeEarning || 0);
+    projectedDailyPaise += dailyPaise;
+    projectedContractualTotalPaise += contractualPaise;
+    projectedRemainingPaise += Math.max(0, contractualPaise - creditedPlanPaise);
+  }
+
   const earnings = {
     today: fromPaise(todaySettledPaise),
     todayDailyEarnings: fromPaise(todayPostedDailyPaise),
@@ -344,6 +357,12 @@ export const getUserDashboard = async (userId) => {
     dailyHistoryTotal,
     settledPlanIncome: fromPaise(walletPlanIncomePaise),
     settledReferralIncome: fromPaise(walletReferralIncomePaise),
+    projected: {
+      dailyRateTotal: fromPaise(projectedDailyPaise),
+      contractualTotal: fromPaise(projectedContractualTotalPaise),
+      remainingProjected: fromPaise(projectedRemainingPaise),
+      isProjectedSeparateFromCredited: true,
+    },
     currency: 'INR',
     timezone,
     status: hasIncomeLedgerRecords ? 'verified' : 'not_configured',
