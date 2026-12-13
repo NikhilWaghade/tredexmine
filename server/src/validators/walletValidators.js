@@ -1,6 +1,7 @@
 /**
  * Wallet Deposit and Withdrawal Input Validators
  */
+import { getMinWithdrawalConfig } from '../config/bankTransferConfig.js';
 
 /**
  * Validate Deposit Intent Initiation
@@ -131,16 +132,17 @@ export const validateWithdrawalRequest = (req, res, next) => {
   }
 
   // Validate amount
+  const { minWithdrawalAmount, minWithdrawalPaise } = getMinWithdrawalConfig();
   if (amount === undefined || amount === null || typeof amount !== 'number' || !Number.isFinite(amount)) {
     errors.push('Withdrawal amount must be a valid finite number');
   } else if (amount <= 0) {
     errors.push('Withdrawal amount must be greater than zero');
-  } else if (amount < 100) {
-    errors.push('Minimum withdrawal amount is ₹100');
   } else if (amount > 500000) {
     errors.push('Maximum withdrawal amount per request is ₹500,000');
   } else if (Math.abs(Math.round(amount * 100) - amount * 100) > 1e-6) {
     errors.push('Withdrawal amount cannot have more than 2 decimal places');
+  } else if (Math.round(amount * 100) < minWithdrawalPaise) {
+    errors.push(`Minimum withdrawal amount is ₹${minWithdrawalAmount}`);
   }
 
   // Mandatory idempotency key

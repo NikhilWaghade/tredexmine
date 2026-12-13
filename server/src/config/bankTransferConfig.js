@@ -17,6 +17,41 @@ import { isIntegrityIndexesReady } from './db.js';
 
 const PLACEHOLDER_VALUE_RE = /^(placeholder|dummy|test_only_invalid|change_me|your_)/i;
 
+export const DEFAULT_MIN_WITHDRAWAL_AMOUNT = 100;
+export const MAX_WITHDRAWAL_AMOUNT = 500000;
+
+export const getMinWithdrawalConfig = () => {
+  const raw = process.env.MIN_WITHDRAWAL_AMOUNT;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return {
+      minWithdrawalAmount: DEFAULT_MIN_WITHDRAWAL_AMOUNT,
+      minWithdrawalPaise: DEFAULT_MIN_WITHDRAWAL_AMOUNT * 100,
+    };
+  }
+
+  const trimmed = String(raw).trim();
+  const parsed = Number(trimmed);
+  if (
+    !Number.isFinite(parsed) ||
+    parsed <= 0 ||
+    parsed > MAX_WITHDRAWAL_AMOUNT ||
+    Math.abs(Math.round(parsed * 100) - parsed * 100) > 1e-6
+  ) {
+    throw new Error(
+      `Invalid MIN_WITHDRAWAL_AMOUNT="${trimmed}". Must be a positive finite number <= ${MAX_WITHDRAWAL_AMOUNT} with at most 2 decimal places.`
+    );
+  }
+
+  const minWithdrawalPaise = Math.round(parsed * 100);
+  return {
+    minWithdrawalAmount: minWithdrawalPaise / 100,
+    minWithdrawalPaise,
+  };
+};
+
+export const getMinWithdrawalAmount = () => getMinWithdrawalConfig().minWithdrawalAmount;
+export const getMinWithdrawalPaise = () => getMinWithdrawalConfig().minWithdrawalPaise;
+
 const sanitizeEnvString = (val) => {
   if (typeof val !== 'string') return '';
   const trimmed = val.trim();
@@ -112,6 +147,8 @@ export const getBankTransferConfig = () => {
       }
     : null;
 
+  const { minWithdrawalAmount, minWithdrawalPaise } = getMinWithdrawalConfig();
+
   return {
     isProd,
     isTestMode,
@@ -121,6 +158,8 @@ export const getBankTransferConfig = () => {
     manualWithdrawalEnabled: withdrawalActive,
     hasValidBankConfiguration,
     bankDepositFlag,
+    minWithdrawalAmount,
+    minWithdrawalPaise,
     unavailableReason,
     unavailableMessage,
     businessBankDetails,
