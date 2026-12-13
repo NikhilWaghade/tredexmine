@@ -165,6 +165,7 @@ export function WalletPage() {
     manualWithdrawalEnabled: true,
     financialOperationsEnabled: true,
     testMode: false,
+    minWithdrawalAmount: 100,
     bankDetails: null,
     unavailableReason: null,
     unavailableMessage: null,
@@ -393,6 +394,10 @@ export function WalletPage() {
           manualWithdrawalEnabled: bData.manualWithdrawalEnabled !== false,
           financialOperationsEnabled: bData.financialOperationsEnabled !== false,
           testMode: resolvedTestMode,
+          minWithdrawalAmount:
+            Number.isFinite(Number(bData.minWithdrawalAmount)) && Number(bData.minWithdrawalAmount) > 0
+              ? Number(bData.minWithdrawalAmount)
+              : 100,
           bankDetails: resolvedBankDetails,
           unavailableReason: bData.unavailableReason || null,
           unavailableMessage: bData.unavailableMessage || null,
@@ -878,12 +883,13 @@ export function WalletPage() {
     const amountNum = Number(withdrawAmount);
     const currentBalance = Number(walletData?.balance ?? balance ?? 0);
 
+    const minWithdrawal = bankTransferConfig.minWithdrawalAmount || 100;
     if (!withdrawAmount || isNaN(amountNum)) {
       errors.amount = 'Please enter a valid withdrawal amount';
     } else if (amountNum <= 0) {
       errors.amount = 'Withdrawal amount must be greater than zero';
-    } else if (amountNum < 100) {
-      errors.amount = 'Minimum withdrawal amount is ₹100';
+    } else if (amountNum < minWithdrawal) {
+      errors.amount = `Minimum withdrawal amount is ₹${minWithdrawal}`;
     } else if (amountNum > 500000) {
       errors.amount = 'Maximum withdrawal amount per transaction is ₹500,000';
     } else if (amountNum > currentBalance) {
@@ -1513,7 +1519,7 @@ export function WalletPage() {
                       <span className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 font-bold text-lg">₹</span>
                       <input
                         type="number"
-                        min="100"
+                        min={bankTransferConfig.minWithdrawalAmount || 100}
                         max="500000"
                         value={bankDepositAmount}
                         onChange={(e) => setBankDepositAmount(e.target.value)}
@@ -1777,7 +1783,7 @@ export function WalletPage() {
                       </span>
                       <input
                         type="number"
-                        min="100"
+                        min={bankTransferConfig.minWithdrawalAmount || 100}
                         max="500000"
                         value={depositAmount}
                         onChange={(e) => setDepositAmount(e.target.value)}
@@ -1986,7 +1992,7 @@ export function WalletPage() {
                     </span>
                     <input
                       type="number"
-                      min="100"
+                      min={bankTransferConfig.minWithdrawalAmount || 100}
                       max={balance}
                       value={withdrawAmount}
                       onChange={(e) => {
@@ -2006,7 +2012,7 @@ export function WalletPage() {
                     <p className="text-xs text-rose-400 mt-1 font-medium">{withdrawErrors.amount}</p>
                   )}
                   <p className="text-[11px] text-gray-400 mt-1.5">
-                    Minimum: ₹100 • Reserved balance is refunded automatically if rejected or cancelled.
+                    Minimum: ₹{bankTransferConfig.minWithdrawalAmount || 100} • Reserved balance is refunded automatically if rejected or cancelled.
                   </p>
                 </div>
 
@@ -2227,7 +2233,7 @@ export function WalletPage() {
                   size="lg"
                   disabled={
                     withdrawSubmitting ||
-                    balance < 100 ||
+                    balance < (bankTransferConfig.minWithdrawalAmount || 100) ||
                     Number(withdrawAmount) > balance ||
                     gatewayConfig.financialOperationsEnabled === false ||
                     bankTransferConfig.financialOperationsEnabled === false ||
