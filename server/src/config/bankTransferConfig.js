@@ -104,8 +104,9 @@ export const getBankTransferConfig = () => {
   // Deposit fails safely if global switch, integrity indexes, deposit flag, or required bank configuration is missing
   const depositActive =
     financialOperationsEnabled && bankTransferEnabled && bankDepositFlag && hasValidBankConfiguration;
+  // Manual withdrawals are controlled independently by financialOperationsEnabled and MANUAL_WITHDRAWAL_ENABLED
   const withdrawalActive =
-    financialOperationsEnabled && bankTransferEnabled && manualWithdrawalFlag;
+    financialOperationsEnabled && manualWithdrawalFlag;
 
   let unavailableReason = null;
   let unavailableMessage = null;
