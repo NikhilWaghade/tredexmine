@@ -18,6 +18,7 @@ export function AuthModal() {
   });
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
 
   const [formData, setFormData] = useState(() => {
     let initialRef = '';
@@ -44,6 +45,29 @@ export function AuthModal() {
     referrerName: null,
     message: null,
   });
+
+  // Reset form state helper (used after successful auth or modal close)
+  const resetFormState = () => {
+    setFormData({
+      name: '',
+      email: '',
+      password: '',
+      referredBy: '',
+    });
+    setShowPassword(false);
+    setReferralValidation({
+      checking: false,
+      valid: null,
+      referrerName: null,
+      message: null,
+    });
+    if (authError) setAuthError(null);
+  };
+
+  const handleClose = () => {
+    resetFormState();
+    closeAuthModal();
+  };
 
   // Live validator for entered referral code
   const validateCodeDirectly = async (code) => {
@@ -131,6 +155,7 @@ export function AuthModal() {
           referredBy: formData.referredBy?.trim() ? formData.referredBy.trim().toUpperCase() : undefined,
         });
       }
+      resetFormState();
     } catch {
       // Error is stored in authError
     } finally {
@@ -143,7 +168,7 @@ export function AuthModal() {
       {/* Modal Backdrop */}
       <div
         className="fixed inset-0"
-        onClick={closeAuthModal}
+        onClick={handleClose}
         aria-hidden="true"
       />
 
@@ -151,7 +176,7 @@ export function AuthModal() {
       <div className="relative w-full max-w-md rounded-2xl bg-[#0f0920] border border-purple-900/50 p-6 sm:p-8 shadow-2xl shadow-purple-950/80 z-10">
         {/* Close Button */}
         <button
-          onClick={closeAuthModal}
+          onClick={handleClose}
           className="absolute top-4 right-4 text-gray-400 hover:text-white p-2 rounded-lg hover:bg-white/5 transition-colors focus:outline-none"
           aria-label="Close authentication modal"
         >
@@ -231,6 +256,7 @@ export function AuthModal() {
               <input
                 type="text"
                 name="name"
+                autoComplete="name"
                 required
                 value={formData.name}
                 onChange={handleChange}
@@ -247,6 +273,7 @@ export function AuthModal() {
             <input
               type="email"
               name="email"
+              autoComplete="email"
               required
               value={formData.email}
               onChange={handleChange}
@@ -259,15 +286,36 @@ export function AuthModal() {
             <label className="block text-xs font-semibold uppercase tracking-wider text-gray-300 mb-1.5">
               Password
             </label>
-            <input
-              type="password"
-              name="password"
-              required
-              value={formData.password}
-              onChange={handleChange}
-              placeholder="••••••••"
-              className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-purple-900/40 text-white placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-[#7A56D6] focus:border-transparent transition-all"
-            />
+            <div className="relative">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                name="password"
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                required
+                value={formData.password}
+                onChange={handleChange}
+                placeholder="••••••••"
+                className="w-full px-4 py-2.5 pr-11 rounded-xl bg-white/[0.04] border border-purple-900/40 text-white placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-[#7A56D6] focus:border-transparent transition-all"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-pressed={showPassword}
+                className="absolute inset-y-0 right-0 flex items-center px-3 text-gray-400 hover:text-white transition-colors focus:outline-none"
+              >
+                {showPassword ? (
+                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
+                  </svg>
+                ) : (
+                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                  </svg>
+                )}
+              </button>
+            </div>
           </div>
 
           {mode === 'register' && (
