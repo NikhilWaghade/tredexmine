@@ -1,6 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { registerValidation, loginValidation } from '../src/validators/authValidators.js';
+import {
+  registerValidation,
+  loginValidation,
+  forgotPasswordValidation,
+  resetPasswordValidation,
+} from '../src/validators/authValidators.js';
 import { register } from '../src/controllers/auth/authController.js';
 import { User } from '../src/models/User.js';
 import { Wallet } from '../src/models/Wallet.js';
@@ -303,6 +308,58 @@ describe('Auth Validators Unit Tests', () => {
         Wallet.findOne = originalWalletFindOne;
         Wallet.create = originalWalletCreate;
       }
+    });
+  });
+
+  describe('password reset validation', () => {
+    it('accepts a valid forgot-password email', () => {
+      const req = { body: { email: 'member@example.com' } };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      forgotPasswordValidation(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.strictEqual(nextCalled, true);
+    });
+
+    it('rejects an invalid forgot-password email', () => {
+      const req = { body: { email: 'not-an-email' } };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      forgotPasswordValidation(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.strictEqual(nextCalled, false);
+      assert.strictEqual(res.statusCode, 400);
+    });
+
+    it('rejects weak reset passwords', () => {
+      const req = { body: { token: 'x'.repeat(43), password: '12345' } };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      resetPasswordValidation(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.strictEqual(nextCalled, false);
+      assert.strictEqual(res.statusCode, 400);
+    });
+
+    it('accepts a valid reset token and password', () => {
+      const req = { body: { token: 'x'.repeat(43), password: 'new-password-123' } };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      resetPasswordValidation(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.strictEqual(nextCalled, true);
     });
   });
 });

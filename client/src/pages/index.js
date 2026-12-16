@@ -7,4 +7,5 @@ export * from './About';
 export * from './Contact';
 export * from './Admin';
 export * from './NotFound';
+export * from './ResetPassword';
 

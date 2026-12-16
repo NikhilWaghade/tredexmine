@@ -6,6 +6,7 @@ export const ROUTES = {
   CONTACT: '/contact',
   LOGIN: '/login',
   REGISTER: '/register',
+  RESET_PASSWORD: '/reset-password',
   WALLET: '/wallet',
   REFERRALS: '/referrals',
   ADMIN: '/admin',

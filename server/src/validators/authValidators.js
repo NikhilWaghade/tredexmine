@@ -91,6 +91,40 @@ export const loginValidation = (req, res, next) => {
   next();
 };
 
+export const forgotPasswordValidation = (req, res, next) => {
+  const { email } = req.body || {};
+  if (!email || typeof email !== 'string' || !validator.isEmail(email.trim())) {
+    return res.status(400).json({
+      success: false,
+      message: 'Please provide a valid email address',
+    });
+  }
+  next();
+};
+
+export const resetPasswordValidation = (req, res, next) => {
+  const { token, password } = req.body || {};
+  const errors = [];
+
+  if (!token || typeof token !== 'string' || token.trim().length < 32) {
+    errors.push('Reset token is invalid');
+  }
+  if (!password || typeof password !== 'string') {
+    errors.push('Password is required');
+  } else if (password.length < 6) {
+    errors.push('Password must be at least 6 characters long');
+  }
+
+  if (errors.length > 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'Validation failed',
+      errors,
+    });
+  }
+  next();
+};
+
 /**
  * Middleware validator for development admin provisioning requests
  */
@@ -133,5 +167,7 @@ export const devAdminProvisionValidation = (req, res, next) => {
 export default {
   registerValidation,
   loginValidation,
+  forgotPasswordValidation,
+  resetPasswordValidation,
   devAdminProvisionValidation,
 };

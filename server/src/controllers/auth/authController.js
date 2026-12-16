@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
+import bcryptjs from 'bcryptjs';
 import { User } from '../../models/User.js';
 import { RefreshToken } from '../../models/RefreshToken.js';
 import {
@@ -11,6 +12,125 @@ import {
   getRefreshCookieOptions,
 } from '../../utils/tokenService.js';
 import { createWalletForUser } from '../../services/walletService.js';
+import {
+  createPasswordResetToken,
+  getPasswordResetExpiryMinutes,
+  sendPasswordResetEmail,
+} from '../../services/emailService.js';
+
+const GENERIC_PASSWORD_RESET_RESPONSE =
+  'If an account exists for this email address, password reset instructions may arrive shortly. If you do not receive an email, please try again later.';
+
+export const forgotPassword = async (req, res, next) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const user = await User.findOne({ email, isActive: true }).select('_id email name');
+
+    if (user) {
+      const rawToken = createPasswordResetToken();
+      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+      const expiryMinutes = getPasswordResetExpiryMinutes();
+      const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000);
+
+      await User.findOneAndUpdate(
+        { _id: user._id, isActive: true },
+        {
+          $set: {
+            passwordResetTokenHash: tokenHash,
+            passwordResetExpires: expiresAt,
+          },
+        }
+      );
+
+      try {
+        const delivery = await sendPasswordResetEmail({
+          email: user.email,
+          resetToken: rawToken,
+        });
+        if (delivery.mocked) {
+          await User.updateOne(
+            { _id: user._id, passwordResetTokenHash: tokenHash },
+            { $unset: { passwordResetTokenHash: '', passwordResetExpires: '' } }
+          );
+          console.warn('[PasswordReset] Email delivery suppressed by mock configuration');
+        } else {
+          console.info('[PasswordReset] Provider accepted reset email', {
+            provider: delivery.provider,
+            providerId: delivery.providerId,
+            status: delivery.status,
+          });
+        }
+      } catch (error) {
+        await User.updateOne(
+          { _id: user._id, passwordResetTokenHash: tokenHash },
+          { $unset: { passwordResetTokenHash: '', passwordResetExpires: '' } }
+        );
+        console.error('[PasswordReset] Email delivery failed', {
+          code: error?.code || 'EMAIL_DELIVERY_FAILED',
+          statusCode: Number.isInteger(error?.statusCode) ? error.statusCode : undefined,
+        });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: GENERIC_PASSWORD_RESET_RESPONSE,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const resetPassword = async (req, res, next) => {
+  try {
+    const token = String(req.body?.token || '').trim();
+    const password = String(req.body?.password || '');
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const passwordHash = await bcryptjs.hash(password, await bcryptjs.genSalt(10));
+
+    if (mongoose.connection?.readyState === 1 || User.findOneAndUpdate !== mongoose.Model.findOneAndUpdate) {
+      const resetUser = await User.findOneAndUpdate(
+        {
+          passwordResetTokenHash: tokenHash,
+          passwordResetExpires: { $gt: new Date() },
+          isActive: true,
+        },
+        {
+          $set: { password: passwordHash },
+          $unset: {
+            passwordResetTokenHash: '',
+            passwordResetExpires: '',
+          },
+        },
+        { new: true }
+      );
+
+      if (!resetUser) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid or expired password reset token',
+        });
+      }
+
+      await RefreshToken.updateMany(
+        { user: resetUser._id, isRevoked: false },
+        { $set: { isRevoked: true, revokedAt: new Date() } }
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: 'Password Reset Successfully',
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid or expired password reset token',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 /**
  * Register a new user and automatically create their wallet
