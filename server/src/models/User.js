@@ -81,6 +81,17 @@ const userSchema = new mongoose.Schema(
       default: 'NOT_ELIGIBLE',
       index: true,
     },
+    passwordResetTokenHash: {
+      type: String,
+      default: null,
+      select: false,
+      index: true,
+    },
+    passwordResetExpires: {
+      type: Date,
+      default: null,
+      select: false,
+    },
   },
   {
     timestamps: true,

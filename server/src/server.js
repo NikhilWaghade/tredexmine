@@ -5,6 +5,7 @@ import app from './app.js';
 import { connectDB, verifyRequiredIntegrityIndexes } from './config/db.js';
 import { validateJwtConfig } from './utils/tokenService.js';
 import { validateProductionEnv, resolveDeploymentEnv } from './config/validateEnv.js';
+import { validatePasswordResetEmailConfig } from './services/emailService.js';
 import {
   startWebhookReconciliationScheduler,
   stopWebhookReconciliationScheduler,
@@ -27,6 +28,7 @@ const startServer = async () => {
   try {
     // 1. Validate all required production environment variables (fails fast)
     validateProductionEnv();
+    validatePasswordResetEmailConfig();
 
     // 2. Validate environment configuration and JWT secrets before accepting traffic
     validateJwtConfig();

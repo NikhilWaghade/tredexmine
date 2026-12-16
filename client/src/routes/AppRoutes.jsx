@@ -19,6 +19,9 @@ const AdminDashboardPage = lazy(() =>
 );
 const AboutPage = lazy(() => import('../pages/About').then((m) => ({ default: m.AboutPage })));
 const ContactPage = lazy(() => import('../pages/Contact').then((m) => ({ default: m.ContactPage })));
+const ResetPasswordPage = lazy(() =>
+  import('../pages/ResetPassword').then((m) => ({ default: m.ResetPasswordPage }))
+);
 const NotFoundPage = lazy(() =>
   import('../pages/NotFound').then((m) => ({ default: m.NotFoundPage }))
 );
@@ -108,6 +111,7 @@ export function AppRoutes() {
           />
           <Route path={ROUTES.LOGIN} element={<LoginRoute />} />
           <Route path={ROUTES.REGISTER} element={<RegisterRoute />} />
+          <Route path={ROUTES.RESET_PASSWORD} element={<ResetPasswordPage />} />
           <Route path={ROUTES.ABOUT} element={<AboutPage />} />
           <Route path={ROUTES.CONTACT} element={<ContactPage />} />
           <Route path={ROUTES.NOT_FOUND} element={<NotFoundPage />} />

@@ -32,11 +32,23 @@ export const logout = async () => {
   }
 };
 
+export const forgotPassword = async (email) => {
+  const response = await api.post('/auth/forgot-password', { email });
+  return response.data;
+};
+
+export const resetPassword = async (token, password) => {
+  const response = await api.post('/auth/reset-password', { token, password });
+  return response.data;
+};
+
 export default {
   login,
   register,
   getMe,
   refreshToken,
   logout,
+  forgotPassword,
+  resetPassword,
 };
 

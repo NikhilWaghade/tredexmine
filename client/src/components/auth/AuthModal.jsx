@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuth } from '../../context';
 import { Button } from '../common';
-import { referralService } from '../../services';
+import { authService, referralService } from '../../services';
 
 export function AuthModal() {
   const location = useLocation();
@@ -19,6 +19,9 @@ export function AuthModal() {
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotMessage, setForgotMessage] = useState('');
+  const [forgotError, setForgotError] = useState('');
 
   const [formData, setFormData] = useState(() => {
     let initialRef = '';
@@ -54,6 +57,9 @@ export function AuthModal() {
       password: '',
       referredBy: '',
     });
+    setForgotEmail('');
+    setForgotMessage('');
+    setForgotError('');
     setShowPassword(false);
     setReferralValidation({
       checking: false,
@@ -143,6 +149,28 @@ export function AuthModal() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (mode === 'forgot') {
+      setIsSubmitting(true);
+      setForgotMessage('');
+      setForgotError('');
+      try {
+        const result = await authService.forgotPassword(forgotEmail.trim());
+        setForgotMessage(
+          result.message ||
+            'If an account exists for this email address, password reset instructions may arrive shortly. If you do not receive an email, please try again later.'
+        );
+      } catch (err) {
+        setForgotError(
+          err.response?.data?.message ||
+            err.message ||
+            'Unable to process the password reset request.'
+        );
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       if (mode === 'login') {
@@ -195,16 +223,23 @@ export function AuthModal() {
             </div>
           </div>
           <h3 className="text-2xl font-bold text-white tracking-tight">
-            {mode === 'login' ? 'Sign In to Minetrades' : 'Create an Account'}
+            {mode === 'login'
+              ? 'Sign In to Minetrades'
+              : mode === 'register'
+                ? 'Create an Account'
+                : 'Forgot Password'}
           </h3>
           <p className="text-sm text-gray-400 mt-1">
             {mode === 'login'
               ? 'Access your mining plans, wallet, and compute rigs'
-              : 'Deploy cloud mining power and manage your assets'}
+              : mode === 'register'
+                ? 'Deploy cloud mining power and manage your assets'
+                : 'Enter your registered email address'}
           </p>
         </div>
 
         {/* Tab Switcher */}
+        {mode !== 'forgot' && (
         <div className="grid grid-cols-2 p-1 bg-white/[0.04] border border-white/10 rounded-xl mb-6">
           <button
             type="button"
@@ -235,6 +270,7 @@ export function AuthModal() {
             Register
           </button>
         </div>
+        )}
 
         {/* Error Alert */}
         {authError && (
@@ -248,6 +284,40 @@ export function AuthModal() {
 
         {/* Auth Form */}
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          {mode === 'forgot' && (
+            <>
+              {forgotMessage && (
+                <div className="p-3 rounded-xl bg-emerald-950/60 border border-emerald-800/60 text-emerald-200 text-sm">
+                  {forgotMessage}
+                </div>
+              )}
+              {forgotError && (
+                <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-800/60 text-rose-200 text-sm">
+                  {forgotError}
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-300 mb-1.5">
+                  Registered Email Address
+                </label>
+                <input
+                  type="email"
+                  name="forgotEmail"
+                  autoComplete="email"
+                  required
+                  value={forgotEmail}
+                  onChange={(event) => {
+                    setForgotEmail(event.target.value);
+                    setForgotMessage('');
+                    setForgotError('');
+                  }}
+                  placeholder="user@example.com"
+                  className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-purple-900/40 text-white placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-[#7A56D6] focus:border-transparent transition-all"
+                />
+              </div>
+            </>
+          )}
+
           {mode === 'register' && (
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wider text-gray-300 mb-1.5">
@@ -266,6 +336,7 @@ export function AuthModal() {
             </div>
           )}
 
+          {mode !== 'forgot' && (
           <div>
             <label className="block text-xs font-semibold uppercase tracking-wider text-gray-300 mb-1.5">
               Email Address
@@ -281,7 +352,9 @@ export function AuthModal() {
               className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-purple-900/40 text-white placeholder-gray-500 text-sm focus:outline-none focus:ring-2 focus:ring-[#7A56D6] focus:border-transparent transition-all"
             />
           </div>
+          )}
 
+          {mode !== 'forgot' && (
           <div>
             <label className="block text-xs font-semibold uppercase tracking-wider text-gray-300 mb-1.5">
               Password
@@ -316,7 +389,22 @@ export function AuthModal() {
                 )}
               </button>
             </div>
+            {mode === 'login' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('forgot');
+                  setAuthError(null);
+                  setForgotMessage('');
+                  setForgotError('');
+                }}
+                className="mt-2 ml-auto block text-xs font-semibold text-purple-300 hover:text-purple-200 transition-colors"
+              >
+                Forgot Password?
+              </button>
+            )}
           </div>
+          )}
 
           {mode === 'register' && (
             <div>
@@ -376,12 +464,25 @@ export function AuthModal() {
                 </svg>
                 Processing...
               </span>
-            ) : mode === 'login' ? (
-              'Sign In'
-            ) : (
-              'Create Account'
-            )}
+            ) : mode === 'login'
+              ? 'Sign In'
+              : mode === 'register'
+                ? 'Create Account'
+                : 'Send Reset Link'}
           </Button>
+          {mode === 'forgot' && (
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setForgotMessage('');
+                setForgotError('');
+              }}
+              className="text-sm text-center font-semibold text-gray-300 hover:text-white transition-colors"
+            >
+              Back to Login
+            </button>
+          )}
         </form>
       </div>
     </div>
