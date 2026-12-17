@@ -582,15 +582,16 @@ describe('Referral & Earn System — Business Rules, Security & Concurrency Test
     assert.strictEqual(reward.status, 'CREDITED');
   });
 
-  it('10. enforces exact 5-tier referral reward schedule across all plan amounts', async () => {
+  it('10. enforces exact 6-tier referral reward schedule across all plan amounts', async () => {
     const { calculateReferralReward } = await import('../src/services/referralService.js');
 
-    // Verify all 5 tiers
+    // Verify all 6 tiers
     assert.strictEqual(calculateReferralReward(300), 100);
     assert.strictEqual(calculateReferralReward(500), 150);
     assert.strictEqual(calculateReferralReward(1000), 250);
     assert.strictEqual(calculateReferralReward(2000), 400);
     assert.strictEqual(calculateReferralReward(5000), 500);
+    assert.strictEqual(calculateReferralReward(10000), 1000);
 
     // Verify non-qualifying plan amounts receive 0 reward
     assert.strictEqual(calculateReferralReward(150), 0);
@@ -764,7 +765,7 @@ describe('Referral & Earn System — Business Rules, Security & Concurrency Test
     assert.strictEqual(body.success, true);
     assert.strictEqual(body.data.referralCode, 'TXMALICE01');
     assert.ok(Array.isArray(body.data.rewardTiers));
-    assert.strictEqual(body.data.rewardTiers.length, 5);
+    assert.strictEqual(body.data.rewardTiers.length, 6);
     assert.strictEqual(body.data.totalReferrals, 1); // Bob Smith
 
     // Referred user has 0 referrals

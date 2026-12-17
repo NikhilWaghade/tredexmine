@@ -578,17 +578,17 @@ describe('Catalog Precision, Index Verifier, Concurrent Cross-Collection Payment
     }
   });
 
-  it('5. Validates referral reward tiers (5 tiers + ₹10,000 returns 0), rejects invalid code/self-referral, credits once per referred user, and enhances summary/history fields', () => {
+  it('5. Validates referral reward tiers (6 tiers including Elite), rejects invalid code/self-referral, credits once per referred user, and enhances summary/history fields', () => {
     assert.strictEqual(calculateReferralReward(300), 100);
     assert.strictEqual(calculateReferralReward(500), 150);
     assert.strictEqual(calculateReferralReward(1000), 250);
     assert.strictEqual(calculateReferralReward(2000), 400);
     assert.strictEqual(calculateReferralReward(5000), 500);
-    assert.strictEqual(calculateReferralReward(10000), 0);
-    assert.strictEqual(Object.keys(REFERRAL_REWARD_MAP).length, 5);
+    assert.strictEqual(calculateReferralReward(10000), 1000);
+    assert.strictEqual(Object.keys(REFERRAL_REWARD_MAP).length, 6);
   });
 
-  it('6. Enforces referral summary/history qualifying plan metadata and ₹10,000 unapproved tier notice without exposing sensitive fields', async () => {
+  it('6. Enforces referral summary/history qualifying plan metadata including the Elite tier without exposing sensitive fields', async () => {
     const orig = {
       UserFindById: User.findById,
       UserCountDocuments: User.countDocuments,
@@ -653,7 +653,7 @@ describe('Catalog Precision, Index Verifier, Concurrent Cross-Collection Payment
       const summary = await getReferralSummary(refUserId);
       assert.strictEqual(summary.pendingRewardsCount, 1);
       assert.strictEqual(summary.pendingAmount, 100);
-      assert.match(summary.unapprovedTiersNote, /10,000/);
+      assert.strictEqual(summary.rewardTiers.length, 6);
 
       const hist = await getReferralHistory(refUserId);
       assert.strictEqual(hist.referrals.length, 1);

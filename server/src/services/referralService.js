@@ -18,6 +18,7 @@ export const REFERRAL_REWARD_MAP = Object.freeze({
   1000: 250,
   2000: 400,
   5000: 500,
+  10000: 1000,
 });
 
 export const REFERRAL_REWARD_TIERS = Object.freeze([
@@ -26,6 +27,7 @@ export const REFERRAL_REWARD_TIERS = Object.freeze([
   { planAmount: 1000, rewardAmount: 250, planName: 'Professional' },
   { planAmount: 2000, rewardAmount: 400, planName: 'Advanced' },
   { planAmount: 5000, rewardAmount: 500, planName: 'Premium' },
+  { planAmount: 10000, rewardAmount: 1000, planName: 'Elite' },
 ]);
 
 export const calculateReferralReward = (planAmount) => {
@@ -109,7 +111,7 @@ export const validateReferralCode = async (code) => {
  * Process referral reward when a referred user's first eligible plan purchase is confirmed
  *
  * Guaranteed Invariants:
- * 1. Tiered reward mapped by eligible plan amount (₹300->₹100, ₹500->₹150, ₹1000->₹250, ₹2000->₹400, ₹5000->₹500; ₹10,000 tier requires business approval).
+ * 1. Tiered reward mapped by eligible plan amount (₹300->₹100, ₹500->₹150, ₹1000->₹250, ₹2000->₹400, ₹5000->₹500, ₹10,000->₹1,000).
  * 2. Referrer receives reward, NOT the referred user.
  * 3. Exactly one reward per referred user across their lifetime.
  * 4. A qualifying payment record can never generate multiple rewards.
@@ -123,6 +125,9 @@ export const validateReferralCode = async (code) => {
  */
 export const processReferralRewardForPlanPurchase = async ({ payment, session = null }) => {
   if (!payment || !payment.user || !payment._id) {
+    return null;
+  }
+  if (payment.status !== 'captured') {
     return null;
   }
 
@@ -139,19 +144,19 @@ export const processReferralRewardForPlanPurchase = async ({ payment, session = 
   const notesEnv = String(payment?.metadata?.notes?.environment || '').trim().toLowerCase();
   const paymentIsTest = Boolean(
     paymentProvenance === FINANCIAL_PROVENANCE.VERIFIED_SANDBOX ||
-      paymentProvenance === FINANCIAL_PROVENANCE.STAGING ||
-      paymentProvenance === FINANCIAL_PROVENANCE.MOCK ||
-      payment.isTest === true ||
-      payment.gateway === 'dev_simulation' ||
-      payment.gatewayMode === 'test' ||
-      payment.gatewayMode === 'dev_simulation' ||
-      payment.environment === 'staging' ||
-      payment.metadata?.isDevSimulation === true ||
-      payment.metadata?.isRazorpayTestMode === true ||
-      payment.metadata?.gatewayMode === 'test' ||
-      payment.metadata?.appEnv === 'staging' ||
-      notesEnv === 'development' ||
-      notesEnv === 'test'
+    paymentProvenance === FINANCIAL_PROVENANCE.STAGING ||
+    paymentProvenance === FINANCIAL_PROVENANCE.MOCK ||
+    payment.isTest === true ||
+    payment.gateway === 'dev_simulation' ||
+    payment.gatewayMode === 'test' ||
+    payment.gatewayMode === 'dev_simulation' ||
+    payment.environment === 'staging' ||
+    payment.metadata?.isDevSimulation === true ||
+    payment.metadata?.isRazorpayTestMode === true ||
+    payment.metadata?.gatewayMode === 'test' ||
+    payment.metadata?.appEnv === 'staging' ||
+    notesEnv === 'development' ||
+    notesEnv === 'test'
   );
   if (isProduction && paymentIsTest) {
     return null;
@@ -482,8 +487,6 @@ export const getReferralSummary = async (userId) => {
     pendingRewardsCount: pendingRewards,
     pendingAmount,
     totalRewardsEarned,
-    unapprovedTiersNote:
-      'Referral rewards for the ₹10,000 tier are not configured and require separate business approval.',
   };
 };
 
