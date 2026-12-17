@@ -239,9 +239,6 @@ export function ReferralsPage() {
                 </span>
                 <span className="text-purple-400 font-medium">Verified & Ledger Protected</span>
               </div>
-              <div className="text-amber-300/80">
-                • Note: The ₹10,000 tier does not currently carry a referral reward and requires separate business approval.
-              </div>
             </div>
           </div>
         </div>
